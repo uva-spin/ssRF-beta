@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*.pyo
+
+.pytest_cache/
+.coverage
+htmlcov/
+
+.venv/
+venv/
+env/
+
+.DS_Store
+
+
+# LaTeX / editor
+*.aux
+*.log
+*.out
+*.toc
+
+# generated datasets
+data/
