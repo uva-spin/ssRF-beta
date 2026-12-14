@@ -33,6 +33,44 @@ from .presets import material_path
 from .pulse_program import BinPulse, PulseProgram, RFProfile
 from .tensor_optimizer import OptimizerSettings, optimize_tensor, synchronized_program
 
+
+def pulse_spectrum_frames(snapshot, program, T, dt=None):
+    """Spectrum, P, and Q at step 0 and after every integrator step of the program."""
+    m = snapshot.make_model()
+    m.set_program(program)
+    if dt is not None:
+        m.params.dt = dt
+    initial_dt = m.params.dt
+    if m._compiled.end_time > 0:
+        m.start_program(True)
+    else:
+        m.stop_program()
+    t0 = m.t
+    T = float(T)
+    steps, spectra, Ps, Qs = [], [], [], []
+
+    def _record(step):
+        _, _, _, total = m.spectrum_from_state(m.n)
+        pol = m.polarizations()
+        steps.append(step)
+        spectra.append(total.astype(np.float32))
+        Ps.append(float(pol['P']))
+        Qs.append(float(pol['Q']))
+
+    _record(0)
+    count = 0
+    while m.t - t0 < T:
+        remaining = T - (m.t - t0)
+        if remaining < 1e-14 * max(1, T) or m.t + remaining <= m.t or remaining <= 8 * np.spacing(m.t):
+            break
+        m.params.dt = min(initial_dt, remaining)
+        m.step(1)
+        count += 1
+        _record(count)
+    m.params.dt = initial_dt
+    return (np.asarray(steps, dtype=np.int64), np.stack(spectra),
+            np.asarray(Ps, dtype=np.float64), np.asarray(Qs, dtype=np.float64))
+
 SCHEMA = 'ssrf.training_data.v1'
 
 # --------------------------------------------------------------------------- configuration
@@ -57,7 +95,9 @@ DEFAULT_CONFIG: Dict = {
         'preset': 'fast',                     # fast | standard | full (see OPTIMIZER_PRESETS)
         'dnp_during_pulse': False,            # DNP state assumed by the optimizer
         'max_total_power': None,              # None = uncapped; 1 = 0.1 W
+        'power_cap_range': None,              # [min, max] U, drawn uniformly per program; else max_total_power
         'max_total_exposure': None,           # None = uncapped; 34 = 3.4 J
+        'playback_dt': None,                  # None = use optimizer recommended_playback_dt; else force this dt
         'overrides': {},                      # any OptimizerSettings field
         'skip': False,                        # True: states only (spectra + P, Q labels), no optimizer
         'ssrf': True,                         # write an optimized RF row per input event
@@ -65,12 +105,13 @@ DEFAULT_CONFIG: Dict = {
     },
     'sweep': None,                            # e.g. {'p0_values': [...], 'histories_per_p0': 8, 'times': [...], 'dnp': True}
     'chain': None,                            # closed-loop mode, see CHAIN_DEFAULTS
+    'continuous': False,                      # apply the t=0 program, then re-optimize on the recovering line
     'post': {
         'time': 0.0,                          # free evolution after the optimized pulse (0 = none)
         'steps': 0,                           # number of evenly spaced snapshots recorded over 'time'
         'dnp': False,                         # DNP on during the post-pulse evolution
     },
-    'store': {'branches': True, 'populations': True},
+    'store': {'branches': True, 'populations': True, 'pulse_frames': False},
 }
 
 # Closed-loop ("chain") mode: optimize -> apply an imperfect version of the program ->
@@ -138,9 +179,41 @@ def merged_config(user: Optional[Dict] = None) -> Dict:
             raise ValueError('chain p0_values must be fractions in (-1, 1)')
     if cfg['design']['preset'] not in OPTIMIZER_PRESETS:
         raise ValueError(f"Unknown preset {cfg['design']['preset']!r}; choose {sorted(OPTIMIZER_PRESETS)}")
-    if cfg['design'].get('afp_profile') and (sw or ch):
-        raise ValueError('afp_profile cannot be combined with sweep or chain')
+    if cfg['design'].get('afp_profile') and (sw or ch or cfg.get('continuous')):
+        raise ValueError('afp_profile cannot be combined with sweep, chain, or continuous')
+    span = cfg['design'].get('power_cap_range')
+    if span is not None:
+        if len(span) != 2 or not (0 <= float(span[0]) <= float(span[1])):
+            raise ValueError('power_cap_range must be [min, max] with 0 <= min <= max')
+    if cfg.get('continuous'):
+        if cfg['post']['steps'] < 1 or cfg['post']['time'] <= 0:
+            raise ValueError('continuous needs post time > 0 and steps > 0')
+        if sw or ch:
+            raise ValueError('continuous cannot be combined with sweep or chain')
+        cfg['post']['dnp'] = True
     return cfg
+
+
+def continuous_steps(cfg: Dict) -> int:
+    """Saved states on one recovery: the start, then each post-DNP time."""
+    return int(cfg['post']['steps']) + 1
+
+
+def continuous_times(cfg: Dict) -> np.ndarray:
+    post = cfg['post']
+    steps = int(post['steps'])
+    span = float(post['time'])
+    return np.concatenate([[0.0], np.linspace(span/steps, span, steps)])
+
+
+def draw_power_cap(cfg: Dict, rng) -> Optional[float]:
+    """Fixed cap, or a uniform draw from power_cap_range. None is uncapped."""
+    span = cfg['design'].get('power_cap_range')
+    if span:
+        lo, hi = float(span[0]), float(span[1])
+        return float(lo if lo == hi else rng.uniform(lo, hi))
+    cap = cfg['design'].get('max_total_power')
+    return None if cap is None else float(cap)
 
 
 # --------------------------------------------------------------------------- random helpers
@@ -176,7 +249,8 @@ def generate_state(cfg_material: MaterialConfig, history: Dict, rng) -> (object,
     model = cfg_material.make_model(preserve_state=False)
     R = model.Rplus; N = len(R); events = []
     h = history
-    n_burns = int(rng.integers(h['n_burns'][0], h['n_burns'][1]+1))
+    n_burns = 0  # no history burns; the recorded target is the optimal profile
+    # n_burns = int(rng.integers(h['n_burns'][0], h['n_burns'][1]+1))
     afp_slot = int(rng.integers(0, n_burns+1)) if rng.random() < h['afp_probability'] else -1
     for k in range(n_burns+1):
         if k == afp_slot:
@@ -191,20 +265,24 @@ def generate_state(cfg_material: MaterialConfig, history: Dict, rng) -> (object,
                 events.append(dict(kind='afp', center_R=float(center), width_R=float(width), efficiency=eff, bins=len(bins)))
         if k == n_burns:
             break
-        center = rng.choice([-1.0, 1.0])*rng.uniform(*h['burn_center_abs_R'])
-        width = _loguniform(rng, *h['burn_width_R'])
-        bins = _window_bins(R, center, width)
-        if len(bins) == 0:
-            bins = np.array([int(np.argmin(abs(R-center)))])
-        power = _loguniform(rng, *h['burn_total_power_U'])
-        duration = _loguniform(rng, *h['burn_duration'])
-        program = PulseProgram(N, float(R[0]), float(R[-1]), profiles=[RFProfile(
-            'history burn', pulses=[BinPulse(int(j), power/len(bins), 0.0, duration) for j in bins])])
-        model.set_program(program); model.start_program(True)
-        _run_for(model, duration, rf_on=True, dnp_on=bool(h.get('dnp_during_burns', False)))
-        model.stop_program()
-        events.append(dict(kind='burn', center_R=float(center), width_R=float(width), total_power_U=power,
-                           duration=duration, bins=int(len(bins))))
+        # History burns are off. A random center, width, power, and duration
+        # would leave the input off the Boltzmann line; the saved target is the
+        # optimal profile from that line.
+        # center = rng.choice([-1.0, 1.0])*rng.uniform(*h['burn_center_abs_R'])  # horn flipping
+        # center = float(h['burn_center_abs_R'][0])
+        # width = _loguniform(rng, *h['burn_width_R'])
+        # bins = _window_bins(R, center, width)
+        # if len(bins) == 0:
+        #     bins = np.array([int(np.argmin(abs(R-center)))])
+        # power = _loguniform(rng, *h['burn_total_power_U'])
+        # duration = _loguniform(rng, *h['burn_duration'])
+        # program = PulseProgram(N, float(R[0]), float(R[-1]), profiles=[RFProfile(
+        #     'history burn', pulses=[BinPulse(int(j), power/len(bins), 0.0, duration) for j in bins])])
+        # model.set_program(program); model.start_program(True)
+        # _run_for(model, duration, rf_on=True, dnp_on=bool(h.get('dnp_during_burns', False)))
+        # model.stop_program()
+        # events.append(dict(kind='burn', center_R=float(center), width_R=float(width), total_power_U=power,
+        #                    duration=duration, bins=int(len(bins))))
         if rng.random() >= h['wait_zero_probability']:
             lo, hi = float(h['wait'][0]), float(h['wait'][1])
             if hi <= 0:
@@ -263,9 +341,10 @@ def design_from_model(model, mat: MaterialConfig, cfg: Dict, rng) -> Dict:
     pol = model.polarizations()
     settings = OptimizerSettings.from_dict(mat.optimizer)
     for k, v in OPTIMIZER_PRESETS[cfg['design']['preset']].items(): setattr(settings, k, v)
-    settings.max_total_power = cfg['design']['max_total_power']
+    settings.max_total_power = draw_power_cap(cfg, rng)
     settings.max_total_exposure = cfg['design']['max_total_exposure']
     for k, v in cfg['design']['overrides'].items(): setattr(settings, k, v)
+    cap = settings.max_total_power
     settings.seed = int(rng.integers(2**31-1))
     t1 = time.time()
     result = optimize_tensor(snapshot, settings)
@@ -282,6 +361,12 @@ def design_from_model(model, mat: MaterialConfig, cfg: Dict, rng) -> Dict:
             Ps.append(pol_t['P']); Qs.append(pol_t['Q'])
         post_out = dict(post_times=times.astype(np.float32), post_spectra=np.array(spectra, dtype=np.float32),
                         post_P=np.array(Ps), post_Q=np.array(Qs))
+    forced = cfg['design'].get('playback_dt')
+    playback = float(forced) if forced is not None else float(rep['recommended_playback_dt'])
+    if cfg['store'].get('pulse_frames') and float(result.duration) > 0 and np.isfinite(result.duration):
+        step, frames, P, Q = pulse_spectrum_frames(
+            snapshot, result.program, result.duration, dt=playback)
+        post_out.update(pulse_step=step, pulse_spectra=frames, P=P, Q=Q)
     no_rf = rep.get('no_RF_at_same_endpoint')
     return dict(**post_out,
         state_P=pol['P'], state_Q=pol['Q'],
@@ -291,7 +376,8 @@ def design_from_model(model, mat: MaterialConfig, cfg: Dict, rng) -> Dict:
         final_P=rep['final']['P'], final_Q=rep['final']['Q'], delta_Q=rep['delta_Q'],
         no_rf_Q=no_rf.get('Q', float('nan')) if isinstance(no_rf, dict) else float('nan'),
         final_spectrum=ftotal.astype(np.float32),
-        status=rep['status'], playback_dt=float(rep['recommended_playback_dt']),
+        status=rep['status'], playback_dt=playback,
+        power_cap=float('nan') if cap is None else float(cap),
         design_seconds=time.time()-t1)
 
 
@@ -357,6 +443,57 @@ def make_sample(sample_id: int, seed: int, cfg: Dict, materials: Dict[str, Mater
         if row['sample_id'] == sample_id:
             return row
     raise KeyError(f'sample {sample_id} not in event {event_id}')
+
+
+def make_continuous(group: int, seed: int, cfg: Dict, materials: Dict[str, MaterialConfig]) -> (List[Dict], List[Dict]):
+    """Apply the t = 0 program, then design later programs on that recovering line.
+
+    The t = 0 program is played on the live model. Later rows are that post-pulse
+    state after DNP with the RF off, plus a program optimized for the line as it
+    stands. Those later programs are saved and not applied. sample_id = group * n_times
+    + time_index. time_since_burn is the time since the t = 0 pulse ended.
+    """
+    times = continuous_times(cfg)
+    rng = np.random.default_rng([seed, 6151, group])
+    name = cfg['materials'][int(rng.integers(len(cfg['materials'])))]
+    mat = MaterialConfig.from_dict(materials[name].to_dict())
+    p0 = float(rng.uniform(*cfg['p0_range']))
+    mat.parameters.update(p0=p0, q0=None, rf_enabled=False, dnp_enabled=False)
+    t0 = time.time()
+    model, events = generate_state(mat, cfg['history'], rng)
+    forced = cfg['design'].get('playback_dt')
+    if forced:
+        model.params.dt = float(forced)
+    R = np.asarray(model.Rplus, float)
+    state_seconds = time.time()-t0
+    design_cfg = {**cfg, 'post': {**cfg['post'], 'steps': 0, 'time': 0.0}}
+    dnp_during = bool(cfg['design']['dnp_during_pulse'])
+    samples, failures = [], []
+    t_prev = 0.0
+    applied = False
+    for k, t in enumerate(times):
+        _run_for(model, float(t)-t_prev, rf_on=False, dnp_on=True); t_prev = float(t)
+        sid = group*len(times)+k
+        try:
+            work = snapshot_model(model)              # design on a copy; keep the live trajectory
+            # One integrator step. min is pinned too: the material minimum is longer than that step.
+            step = float(model.params.dt)
+            bounds = {'min_duration': step, 'max_duration': step}
+            step_cfg = {**design_cfg, 'design': {**design_cfg['design'], 'overrides': {
+                **design_cfg['design'].get('overrides', {}), **bounds}}}
+            out = design_from_model(work, mat, step_cfg, np.random.default_rng([seed, 6151, group, k]))
+            samples.append(dict(out, sample_id=sid, material=name, p0=p0, events=list(events), group=group,
+                                time_since_burn=float(t), state_seconds=state_seconds,
+                                manipulation=manipulation_keyword(cfg)))
+            if not applied:
+                dt = out['playback_dt']
+                apply_program(model, R, out['powers'], float(out['duration']), dnp_during,
+                              dt=dt if np.isfinite(dt) else None)
+                applied = True
+        except Exception as exc:
+            failures.append(dict(sample_id=sid, group=group, time_since_burn=float(t),
+                                 error=f'{type(exc).__name__}: {exc}', trace=traceback.format_exc()[-2000:]))
+    return samples, failures
 
 
 def make_sweep_group(group: int, seed: int, cfg: Dict, materials: Dict[str, MaterialConfig]) -> (List[Dict], List[Dict]):
@@ -510,7 +647,8 @@ def write_shard(path: Path, samples: List[Dict], store: Dict):
         events_json=np.array([json.dumps(s['events']) for s in samples]),
         group=np.array([s.get('group', s['sample_id']) for s in samples], dtype=np.int64),
         time_since_burn=np.array([s.get('time_since_burn', float('nan')) for s in samples]),
-        chain_round=np.array([s.get('chain_round', -1) for s in samples], dtype=np.int64))
+        chain_round=np.array([s.get('chain_round', -1) for s in samples], dtype=np.int64),
+        power_cap=np.array([s.get('power_cap', float('nan')) for s in samples], dtype=np.float64))
     if 'post_spectra' in samples[0]:
         for k in ('post_times', 'post_spectra', 'post_P', 'post_Q'):
             arrays[k] = np.stack([s[k] for s in samples])
@@ -519,6 +657,20 @@ def write_shard(path: Path, samples: List[Dict], store: Dict):
         arrays['spectrum_minus'] = np.stack([s['spectrum_minus'] for s in samples])
     if store.get('populations', True):
         arrays['populations'] = np.stack([s['populations'] for s in samples])
+    framed = [s for s in samples if 'pulse_spectra' in s] if store.get('pulse_frames') else []
+    if framed:
+        arrays['pulse_spectra'] = np.concatenate([s['pulse_spectra'] for s in framed])
+        arrays['pulse_step'] = np.concatenate([s['pulse_step'] for s in framed])
+        arrays['P'] = np.concatenate([s['P'] for s in framed])
+        arrays['Q'] = np.concatenate([s['Q'] for s in framed])
+        arrays['pulse_frame_sample_id'] = np.concatenate(
+            [np.full(len(s['pulse_step']), s['sample_id'], dtype=np.int64) for s in framed])
+        frames_dir = path.parent/'frames'
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        for s in framed:
+            np.savez_compressed(frames_dir/f'sample_{int(s["sample_id"]):08d}.npz',
+                                step=s['pulse_step'], spectrum=s['pulse_spectra'],
+                                P=s['P'], Q=s['Q'])
     tmp = path.with_name(path.name+'.tmp.npz')
     np.savez_compressed(tmp, **arrays)
     tmp.replace(path)   # atomic: a shard either exists completely or not at all
@@ -541,28 +693,28 @@ def run_block(args):
         return dict(start=start, written=0, skipped=True, failures=[])
     materials = _WORKER_MATERIALS or {n: MaterialConfig.load(material_path(n)) for n in set(cfg['materials'])}
     samples, failures = [], []
-    if cfg.get('sweep') or cfg.get('chain'):   # a block is a range of groups / chains
-        make = make_chain if cfg.get('chain') else make_sweep_group
+    t_gen = time.perf_counter()
+    if cfg.get('sweep') or cfg.get('chain') or cfg.get('continuous'):
+        make = make_chain if cfg.get('chain') else make_sweep_group if cfg.get('sweep') else make_continuous
         for g in range(start, stop):
             s_, f_ = make(g, seed, cfg, materials)
             samples += s_; failures += f_
-        if samples:
-            write_shard(path, samples, cfg['store'])
-        return dict(start=start, written=len(samples), skipped=False, failures=failures,
-                    mean_design_seconds=float(np.mean([s['design_seconds'] for s in samples])) if samples else None)
-    modes = target_modes(cfg)
-    n_modes = len(modes)
-    for event_id in range(start//n_modes, (stop+n_modes-1)//n_modes):
-        try:
-            for row in make_event(event_id, seed, cfg, materials):
-                if start <= row['sample_id'] < stop:
-                    samples.append(row)
-        except Exception as exc:   # record and continue; deterministic seeds allow re-running one id
-            failures.append(dict(sample_id=event_id*n_modes, error=f'{type(exc).__name__}: {exc}',
-                                 trace=traceback.format_exc()[-2000:]))
+    else:
+        modes = target_modes(cfg)
+        n_modes = len(modes)
+        for event_id in range(start//n_modes, (stop+n_modes-1)//n_modes):
+            try:
+                for row in make_event(event_id, seed, cfg, materials):
+                    if start <= row['sample_id'] < stop:
+                        samples.append(row)
+            except Exception as exc:   # record and continue; deterministic seeds allow re-running one id
+                failures.append(dict(sample_id=event_id*n_modes, error=f'{type(exc).__name__}: {exc}',
+                                     trace=traceback.format_exc()[-2000:]))
+    generate_seconds = time.perf_counter() - t_gen
     if samples:
         write_shard(path, samples, cfg['store'])
     return dict(start=start, written=len(samples), skipped=False, failures=failures,
+                generate_seconds=generate_seconds,
                 mean_design_seconds=float(np.mean([s['design_seconds'] for s in samples])) if samples else None)
 
 
@@ -593,14 +745,25 @@ def write_manifest(out: Path, cfg: Dict, seed: int, n_samples: int, shard_size: 
             'events_json': 'the random history that produced the input state',
             'post_times, post_spectra, post_P, post_Q': 'optional: free evolution after the target pulse '
                                                        '(steps x n_bins spectra and their P, Q)',
+            'pulse_spectra, pulse_step, P, Q, pulse_frame_sample_id':
+                'optional (--pulse-frames): total spectrum and polarizations P, Q at every integrator '
+                'dt during the optimal pulse (flattened over samples; step is 0,1,2,…). Sidecar '
+                'frames/sample_XXXXXXXX.npz uses the same names: step, spectrum, P, Q. '
+                'Frame P/Q at step 0 match state_P/state_Q; at the last step they match final_P/final_Q.',
             'material, p0': 'material name and starting Boltzmann P',
-            'group': 'shared input-event id (dual ssRF+AFP); sweep: (P0, history); chain: chain index',
+            'power_cap': 'total RF power limit in U used for this program (NaN if uncapped)',
+            'group': 'shared input-event id (dual ssRF+AFP); sweep: (P0, history); chain: chain index; '
+                     'continuous: one DNP recovery',
             'time_since_burn': 'sweep mode: evolution time since the burn history; chain mode: time since the last '
-                               'applied RF (NaN in random mode)',
+                               'applied RF; continuous: time since the t = 0 pulse ended (NaN in random mode)',
             'chain_round': 'chain mode: optimization round within the chain (-1 otherwise); group = chain index',
         })
     (out/'manifest.json').write_text(json.dumps(manifest, indent=1))
     return manifest
+
+
+# Flattened over samples (Σ steps); must not be reindexed by per-sample argsort.
+_PULSE_FRAME_KEYS = frozenset({'pulse_spectra', 'pulse_step', 'P', 'Q', 'pulse_frame_sample_id'})
 
 
 def load_dataset(out: Path, fields: Optional[List[str]] = None) -> Dict[str, np.ndarray]:
@@ -615,7 +778,9 @@ def load_dataset(out: Path, fields: Optional[List[str]] = None) -> Dict[str, np.
                 parts.setdefault(k, []).append(z[k])
     data = {k: np.concatenate(v) for k, v in parts.items()}
     order = np.argsort(data['sample_id']) if 'sample_id' in data else None
-    return {k: v[order] for k, v in data.items()} if order is not None else data
+    if order is None:
+        return data
+    return {k: (v if k in _PULSE_FRAME_KEYS else v[order]) for k, v in data.items()}
 
 
 def export_sample(out: Path, sample_id: int, program_path: Path, state_path: Optional[Path] = None):

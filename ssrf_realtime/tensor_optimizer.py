@@ -32,7 +32,7 @@ class OptimizationCancelled(RuntimeError): pass
 
 @dataclass
 class OptimizerSettings:
-    max_power: float = 20.0          # Trial command ceiling; NOT watts or a material constant.
+    max_power: float = 100.0          # Trial command ceiling; NOT watts or a material constant.
     max_total_exposure: Optional[float] = None  # T * sum(U_j); None is unlimited, zero forbids RF.
     max_total_power: Optional[float] = None  # sum(U_j), independent of pulse duration.
     profile_smoothing_fwhm_R: float = 0.0  # Q-checked command refinement; zero preserves old profiles.

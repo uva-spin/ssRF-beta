@@ -130,7 +130,7 @@ Every sample is deterministic for a given `--seed`, so any example can be regene
 | `--materials a,b` | `d_butanol_matched` | Materials to draw from (must share a frequency grid) |
 | `--dnp on/off/random` | random | DNP for the whole sample. **on:** history, optimized pulse and post-pulse evolution. **off:** none. **random:** random during history waits, off during the pulse. |
 | `--preset` | `fast` | Optimizer effort: `fast`, `standard` or `full` |
-| `--power-cap U` | none | Total simultaneous RF power (1 = 0.1 W) |
+| `--power-cap U` or `--power-cap MIN MAX` | none | Total simultaneous RF power (1 = 0.1 W). Two values are drawn uniformly for each program and stored as `power_cap` |
 | `--exposure-cap E` | none | Total RF energy, power × time (34 = 3.4 J) |
 | `--config file.json` | — | Override any default in `ssrf_realtime/datagen.py` (`DEFAULT_CONFIG`), e.g. the optimizer duration range |
 | **Random mode** | | |
@@ -160,8 +160,10 @@ Every sample is deterministic for a given `--seed`, so any example can be regene
 | **After the target pulse** | | |
 | `--post-time T`, `--post-steps K` | none | Record K spectra over time T |
 | `--post-dnp` | off | DNP on during that evolution |
+| `--continuous` | off | With `--post-time` and `--post-steps`: apply the t = 0 program, then save the recovering lineshape and a program designed for that state at each post step. Every program is one integration step long. Later programs are not applied. Rows in a recovery share `group`; `time_since_burn` is the time since the t = 0 pulse ended |
 | `--design-dnp` | off | Optimize with DNP on during the pulse (overrides `--dnp` for that part) |
 | `--no-populations` | stored | Skip the level populations to save space |
+| `--pulse-frames` | off | Store the total spectrum at every integrator `dt` during the optimal pulse (flattened `pulse_*` arrays in shards / combined `.npz`, plus `frames/sample_XXXXXXXX.npz`) |
 | `--states-only` | off | Skip the optimizer: store spectra with exact P, Q and branch labels only (~0.5 CPU-s per sample). For [polarization models](TRAINING_POLARIZATION_MODEL.md). |
 | `--ssrf` / `--no-ssrf` | on, unless `--afp-profile` alone | Optimized RF row per input event |
 | `--afp-profile` | off | Q<0 AFP row per event (`final_spectrum` right after the flip, `powers` 1 on swept bins). With `--ssrf --afp-profile`, both rows share the same history (`group`) in one file. |
@@ -214,6 +216,7 @@ Each `shard_XXXXXXXX.npz` holds arrays for its samples:
 | `no_rf_Q` | (n,) | Q at the same endpoint without RF (control) |
 | `final_spectrum` | (n, 500) | total signal after the target program |
 | `post_times`, `post_spectra`, `post_P`, `post_Q` | (n, K), (n, K, 500), … | evolution after the target pulse (optional) |
+| `pulse_spectra`, `pulse_step`, `P`, `Q`, `pulse_frame_sample_id` | (ΣS, 500), (ΣS,), (ΣS,), (ΣS,), (ΣS,) | optional (`--pulse-frames`): spectrum and polarizations at every `dt`; `P`/`Q` are the frame labels (step 0 ≡ `state_*`, last step ≡ `final_*`); also `frames/sample_XXXXXXXX.npz` with `step`, `spectrum`, `P`, `Q` |
 | `group` | (n,) | shared input event (dual ssRF+AFP), burn-history index (sweep), or chain index; samples sharing it are correlated |
 | `chain_round` | (n,) | chain mode: optimization round (−1 otherwise) |
 | `status` | (n,) | optimizer status (`completed`, `needs_finer_time_step`, …) |
