@@ -13,7 +13,7 @@ from ssrf_loop.status import status_text
 
 def run_gui_check(args, QtWidgets):
     blank = dict(
-        edge=1, rf_pending=1, rf_eta=None, nmr_pending=0, nmr_eta=None,
+        cycles=1, rf_pending=1, rf_eta=None, nmr_pending=0, nmr_eta=None,
         acq_n=None, acq_need=None, pq=None, true_p=0.1, true_q=-0.2,
         pq_dt=None, pulse_dt=None, rf_delay=0.4,
     )
@@ -21,9 +21,7 @@ def run_gui_check(args, QtWidgets):
         blank, rf_eta=0.4, nmr_eta=12.0, acq_n=3, acq_need=8, pq=(0.12, -0.034),
         pq_dt=0.0005, pulse_dt=0.012, rf_delay=1.25, true_p=-0.5, true_q=0.25,
     )
-    assert [len(line) for line in status_text(blank).splitlines()] == [
-        len(line) for line in status_text(full).splitlines()
-    ]
+    assert len(status_text(blank).splitlines()) == len(status_text(full).splitlines()) == 3
     eng = LoopEngine(args.material, args.polarization, args.rf_profile)
     eng.cfg.rf_delay = 0.0
     eng.cfg.sweep_delay = 10.0
@@ -34,18 +32,18 @@ def run_gui_check(args, QtWidgets):
     win = LoopWindow(eng, False)
     assert win.styleSheet() == '' and win.status.styleSheet() == ''
     titles = {box.title() for box in win.findChildren(QtWidgets.QGroupBox)}
-    assert {'Run / Hold / Reset', 'Delays & Clock', 'ss-RF / AFP', 'NMR source'} <= titles
+    assert {'Run / Hold / Reset', 'Delays & Clock', 'ss-RF / AFP', 'Instrument (experimental)'} <= titles
     assert win.findChildren(QtWidgets.QSplitter)
     assert eng.pq is not None and math.isfinite(eng.pq[0]) and math.isfinite(eng.pq[1])
     assert 'true P' in win.status.text() and 'true Q' in win.status.text()
     assert eng.clock.pending('rf') == 1
-    eng.clock.edge = 1
+    eng.clock.cycles = 1
     t_before = float(eng.model.t)
-    eng._on_edge()
+    eng._on_cycle()
     assert float(eng.model.t) == t_before
     assert eng.clock.pending('nmr') == 0 and eng.acq is not None and eng.acq['n'] == 0
-    eng.clock.edge = 2
-    eng._on_edge()
+    eng.clock.cycles = 2
+    eng._on_cycle()
     assert float(eng.model.t) == t_before
     assert abs(float(eng.model.params.dt) - STEP_DT) < 1e-15
     assert eng.step == 0.0
@@ -59,8 +57,8 @@ def run_gui_check(args, QtWidgets):
     assert eng.pq_dt >= 0.0 and eng.pulse_dt >= 0.0
     win.apply(eng.snapshot())
     text = win.status.text()
-    assert 'P/Q infer' in text and 'program infer' in text and 'send' in text and 'ms' in text
-    assert 'edge' in text and 'RF' in text and 'NMR' in text
+    assert 'Infer' in text and 'P/Q' in text and 'program' in text and 'ms' in text
+    assert 'cycles' in text and 'RF' in text and 'NMR' in text
     remain = float(eng.burn[1])
     played = eng.playback + remain
     eng.held = None
@@ -116,7 +114,8 @@ def run_gui_check(args, QtWidgets):
     eng.send()
     assert 'empty' in eng.err.lower()
     win.apply(eng.snapshot())
-    assert 'empty' in win.note.text().lower()
+    err_text = win.error_line.text().lower()
+    assert 'empty' in err_text or 'address' in err_text
     eng.set_mode(False)
     win.apply(eng.snapshot())
     if abs(win.p0.value() - 0.30) < 1e-12:

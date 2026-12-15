@@ -1,4 +1,11 @@
+"""Send inferred power programs to the RF generator (SCPI list or MXG AM/FM)."""
 import socket
+
+from ssrf_loop.mxg_hardware.playback import MxgPlaybackError, play_power_profile, stop_playback
+
+GEN_MODE_LIST = 'list'
+GEN_MODE_AM_FM = 'am_fm'
+GENERATOR_SEND_MODES = (GEN_MODE_LIST, GEN_MODE_AM_FM)
 
 
 def parse_address(address, default_port=5025):
@@ -49,6 +56,39 @@ def send_scpi(address, commands, timeout=2.0):
     finally:
         sock.close()
     return host, port
+
+
+def send_list_program(address, program):
+    freq = program['freq']
+    powers = program['powers']
+    duration = program['duration']
+    host, port = send_scpi(address, scpi_list(freq, powers, duration))
+    return f'sent SCPI list to {host}:{port}'
+
+
+def send_am_fm_program(program, u_max, seconds, bin_us, step_us, mxg_address):
+    try:
+        label = play_power_profile(
+            program['freq'], program['powers'], u_max, seconds,
+            bin_us=bin_us, step_us=step_us, mxg_address=mxg_address, async_run=True,
+        )
+    except MxgPlaybackError as exc:
+        raise RuntimeError(str(exc)) from exc
+    return label
+
+
+def send_program(mode, address, program, *, u_max, seconds=30.0, bin_us=51.0, step_us=15.0):
+    mode = str(mode or GEN_MODE_LIST).strip().lower()
+    if mode == GEN_MODE_LIST:
+        return send_list_program(address, program)
+    if mode == GEN_MODE_AM_FM:
+        return send_am_fm_program(program, u_max, seconds, bin_us, step_us, address)
+    raise ValueError(f'unknown generator send mode {mode!r}')
+
+
+def stop_generator_output(mode):
+    if str(mode).lower() == GEN_MODE_AM_FM:
+        stop_playback()
 
 
 def _read_scpi(sock):

@@ -10,7 +10,7 @@ from ssrf_realtime.presets import material_path
 from ssrf_loop.clock import Clock
 from ssrf_loop.config import Cfg
 from ssrf_loop.constants import STEP_DT, TRACE
-from ssrf_loop.generator import scpi_list, send_scpi
+from ssrf_loop.generator import send_program, stop_generator_output
 from ssrf_loop.nmr import NmrListener, parse_nmr_payload
 from ssrf_loop.polarization import load_polarization_model, predict_polarization
 from ssrf_loop.rf_profile import load_rf_profile, predict_rf_profile
@@ -80,6 +80,14 @@ class LoopEngine:
                 self.cfg.nmr_port = port
         if 'gen_addr' in cfg:
             self.cfg.gen_addr = str(cfg['gen_addr'])
+        if 'gen_send_mode' in cfg:
+            mode = str(cfg['gen_send_mode'])
+            if mode != self.cfg.gen_send_mode:
+                stop_generator_output(self.cfg.gen_send_mode)
+            self.cfg.gen_send_mode = mode
+        for key in ('gen_rf_seconds', 'gen_bin_us', 'gen_step_us'):
+            if key in cfg:
+                setattr(self.cfg, key, float(cfg[key]))
         if 'p0' in cfg:
             self.cfg.p0 = float(cfg['p0'])
         if reset:
@@ -112,6 +120,7 @@ class LoopEngine:
             self.nmr.start(int(self.cfg.nmr_port))
         else:
             self.nmr.stop()
+            stop_generator_output(self.cfg.gen_send_mode)
 
     def _new_model(self):
         mat = MaterialConfig.from_dict(MaterialConfig.load(material_path(self.material)).to_dict())
@@ -164,7 +173,7 @@ class LoopEngine:
                 self.err = str(exc)
             if not self.cfg.paused and self.clock.align(now) is not None:
                 try:
-                    self._on_edge()
+                    self._on_cycle()
                 except Exception as exc:
                     self.cfg.paused = True
                     self.paused_at = time.monotonic()
@@ -178,9 +187,9 @@ class LoopEngine:
         self.phys_at = now
         self._sim(wall * float(self.cfg.sim_step))
 
-    def _on_edge(self):
+    def _on_cycle(self):
         released = []
-        for _edge, kind, payload in self.clock.pop():
+        for _cycles, kind, payload in self.clock.pop():
             if kind == 'rf':
                 released.append(payload)
             elif kind == 'nmr':
@@ -353,14 +362,22 @@ class LoopEngine:
         try:
             if self.program is None:
                 raise ValueError('No pulse program yet')
-            host, port = send_scpi(self.cfg.gen_addr, scpi_list(
-                self.program['freq'], self.program['powers'], self.program['duration']))
+            if not str(self.cfg.gen_addr).strip():
+                raise ValueError('Generator address is empty')
+            self.sent = send_program(
+                self.cfg.gen_send_mode,
+                self.cfg.gen_addr,
+                self.program,
+                u_max=float(self.rf_bounds[0]),
+                seconds=float(self.cfg.gen_rf_seconds),
+                bin_us=float(self.cfg.gen_bin_us),
+                step_us=float(self.cfg.gen_step_us),
+            )
         except Exception as exc:
             self.err = str(exc)
             self.sent = ''
             return
         self.err = ''
-        self.sent = f'sent list to {host}:{port}'
 
     def snapshot(self):
         now = self.paused_at if self.cfg.paused else time.monotonic()
@@ -373,7 +390,7 @@ class LoopEngine:
         if not self.cfg.instrument:
             burn = f'{self.afp_note}  {burn}'
         return {
-            'edge': int(self.clock.edge),
+            'cycles': int(self.clock.cycles),
             'rf_pending': int(self.clock.pending('rf')),
             'rf_eta': self.clock.eta('rf', now),
             'nmr_pending': int(self.clock.pending('nmr')),
@@ -404,6 +421,7 @@ class LoopEngine:
             'burn': burn,
             'p0': float(self.model.params.p0),
             'pq_input': self.pq_input,
+            'gen_send_mode': str(self.cfg.gen_send_mode),
         }
 
     def _nmr_listen(self):

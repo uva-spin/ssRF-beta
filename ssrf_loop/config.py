@@ -1,4 +1,5 @@
-from ssrf_loop.constants import NMR_PORT
+from ssrf_loop.constants import DEFAULT_GEN_ADDR, NMR_PORT
+from ssrf_loop.generator import GEN_MODE_LIST
 
 
 class Cfg:
@@ -15,5 +16,9 @@ class Cfg:
         self.dnp = False
         self.instrument = False
         self.nmr_port = NMR_PORT
-        self.gen_addr = ''
+        self.gen_addr = DEFAULT_GEN_ADDR
+        self.gen_send_mode = GEN_MODE_LIST
+        self.gen_rf_seconds = 30.0
+        self.gen_bin_us = 51.0
+        self.gen_step_us = 15.0
         self.paused = False

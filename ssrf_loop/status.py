@@ -28,21 +28,38 @@ def ms_text(seconds):
 
 
 def status_text(snap):
+    """Three readable rows for the header panel (monospace-aligned fields)."""
     if snap.get('acq_n') is None:
-        sweep = 'sweep ----/----'
+        sweep = 'sweep —'
     else:
-        sweep = f"sweep {int(snap['acq_n']):04d}/{int(snap['acq_need']):04d}"
+        sweep = f"sweep {int(snap['acq_n'])}/{int(snap['acq_need'])}"
     pq = snap.get('pq')
-    lines = (
-        f"edge {int(snap['edge']):06d}   "
-        f"RF {int(snap['rf_pending']):02d}  ETA {eta_text(snap.get('rf_eta'))}   "
-        f"NMR {int(snap['nmr_pending']):02d}  ETA {eta_text(snap.get('nmr_eta'))}   "
-        f"{sweep}",
-        f"P {pct_text(None if pq is None else pq[0])}   "
-        f"Q {pct_text(None if pq is None else pq[1])}   "
-        f"true P {pct_text(snap.get('true_p'))}   true Q {pct_text(snap.get('true_q'))}",
-        f"P/Q infer {ms_text(snap.get('pq_dt'))}   "
-        f"program infer {ms_text(snap.get('pulse_dt'))}   "
-        f"send {float(snap.get('rf_delay', 0.0)):5.2f} s",
+    clock = (
+        f"Clock     cycles {int(snap['cycles'])}"
+        f"  ·  RF pending {int(snap['rf_pending'])}  ETA {eta_text(snap.get('rf_eta')).strip()}"
+        f"  ·  NMR pending {int(snap['nmr_pending'])}  ETA {eta_text(snap.get('nmr_eta')).strip()}"
+        f"  ·  {sweep}"
     )
-    return '\n'.join(lines)
+    pol = (
+        f"Polariz.  model P {pct_text(None if pq is None else pq[0]).strip()}"
+        f"   Q {pct_text(None if pq is None else pq[1]).strip()}"
+        f"  ·  true P {pct_text(snap.get('true_p')).strip()}"
+        f"   true Q {pct_text(snap.get('true_q')).strip()}"
+    )
+    infer = (
+        f"Infer     P/Q {ms_text(snap.get('pq_dt')).strip()}"
+        f"  ·  program {ms_text(snap.get('pulse_dt')).strip()}"
+        f"  ·  RF send delay {float(snap.get('rf_delay', 0.0)):5.2f} s"
+    )
+    return '\n'.join((clock, pol, infer))
+
+
+def detail_text(snap):
+    """Second line under metrics: sim burn state or instrument listen/send."""
+    if snap.get('err'):
+        return ''
+    if snap.get('instrument'):
+        listen = snap.get('nmr_listen') or 'NMR socket'
+        tail = snap.get('sent') or 'generator not sent yet'
+        return f"Instrument  {listen}  ·  {tail}"
+    return str(snap.get('burn') or '')

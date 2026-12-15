@@ -1,7 +1,9 @@
 from ssrf_loop.config import Cfg
+from ssrf_loop.constants import DEFAULT_GEN_ADDR
+from ssrf_loop.generator import GEN_MODE_AM_FM, GEN_MODE_LIST
 from ssrf_loop.gui.qt_bind import bind_qt
 from ssrf_loop.gui.worker import LoopWorker
-from ssrf_loop.status import ms_text, status_text
+from ssrf_loop.status import detail_text, ms_text, status_text
 
 QtCore, QtGui, QtWidgets, _Signal = bind_qt()
 
@@ -26,9 +28,13 @@ class LoopWindow(QtWidgets.QMainWindow):
         self._p0_ready = False
         self._p0_touched = False
         self._setting_p0 = False
-        self._fields = {
-            'gen_addr': '' if engine is None else engine.cfg.gen_addr,
-        }
+        if engine is None:
+            gen_addr = DEFAULT_GEN_ADDR
+        else:
+            gen_addr = str(engine.cfg.gen_addr).strip() or DEFAULT_GEN_ADDR
+            if not str(engine.cfg.gen_addr).strip():
+                engine.cfg.gen_addr = gen_addr
+        self._fields = {'gen_addr': gen_addr}
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
         from matplotlib.figure import Figure
         self._build(QtCore, QtGui, QtWidgets, FigureCanvas, Figure)
@@ -45,20 +51,35 @@ class LoopWindow(QtWidgets.QMainWindow):
         outer.setContentsMargins(16, 16, 16, 16)
         outer.setSpacing(12)
 
+        mono = QtGui.QFont('DejaVu Sans Mono')
+        mono.setStyleHint(QtGui.QFont.StyleHint.Monospace)
+        mono.setFixedPitch(True)
+        select = QtCore.Qt.TextInteractionFlag.TextSelectableByMouse
+        status_panel = widgets.QFrame()
+        status_panel.setObjectName('status_panel')
+        status_lay = widgets.QVBoxLayout(status_panel)
+        status_lay.setContentsMargins(0, 0, 0, 0)
+        status_lay.setSpacing(0)
+        self.error_line = widgets.QLabel('')
+        self.error_line.setObjectName('error')
+        self.error_line.setWordWrap(True)
+        self.error_line.setTextInteractionFlags(select)
+        self.error_line.setFont(mono)
+        self.error_line.hide()
         self.status = widgets.QLabel('—')
         self.status.setObjectName('status')
         self.status.setWordWrap(False)
-        self.status.setTextInteractionFlags(
-            QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
-        font = QtGui.QFont('DejaVu Sans Mono')
-        font.setStyleHint(QtGui.QFont.StyleHint.Monospace)
-        font.setFixedPitch(True)
-        self.status.setFont(font)
-        self.note = widgets.QLabel('—')
-        self.note.setObjectName('muted')
-        self.note.setWordWrap(True)
-        outer.addWidget(self.status)
-        outer.addWidget(self.note)
+        self.status.setTextInteractionFlags(select)
+        self.status.setFont(mono)
+        self.status_detail = widgets.QLabel('')
+        self.status_detail.setObjectName('status_detail')
+        self.status_detail.setWordWrap(True)
+        self.status_detail.setTextInteractionFlags(select)
+        self.status_detail.setFont(mono)
+        status_lay.addWidget(self.error_line)
+        status_lay.addWidget(self.status)
+        status_lay.addWidget(self.status_detail)
+        outer.addWidget(status_panel)
 
         controls = widgets.QWidget()
         controls.setObjectName('root')
@@ -90,10 +111,13 @@ class LoopWindow(QtWidgets.QMainWindow):
         self.sweeps.setValue(int(cfg.sweeps))
         self.sweep_delay = self._spin(widgets, cfg.sweep_delay, 0.001, 30, 0.005, 3)
         self.sim_step = self._spin(widgets, cfg.sim_step, 0.0, 30, 0.1, 2)
+        self.nmr_noise = self._spin(widgets, cfg.nmr_noise, 0.0, 1.0, 0.0001, 4)
+        self.nmr_noise.setToolTip('Gaussian noise added to simulated NMR sweeps only')
         delay_lay.addRow('clock s', self.period)
         delay_lay.addRow('send to generator s', self.rf_delay)
         delay_lay.addRow('sweeps', self.sweeps)
         delay_lay.addRow('sweep delay s', self.sweep_delay)
+        delay_lay.addRow('NMR noise σ', self.nmr_noise)
         delay_lay.addRow('sim s / s', self.sim_step)
         col.addWidget(delay_box)
 
@@ -108,29 +132,53 @@ class LoopWindow(QtWidgets.QMainWindow):
             rf_lay.addRow(box)
         col.addWidget(rf_box)
 
-        nmr_box, nmr_lay = self._group(widgets, 'NMR source')
+        nmr_box, nmr_lay = self._group(widgets, 'Instrument (experimental)')
         self.mode = widgets.QCheckBox('Instrument loop')
         self.mode.setChecked(bool(cfg.instrument))
-        self.nmr_noise = self._spin(widgets, cfg.nmr_noise, 0.0, 1.0, 0.0001, 4)
         self.nmr_port = widgets.QSpinBox()
         self.nmr_port.setRange(1, 65535)
         self.nmr_port.setValue(int(cfg.nmr_port))
         self.nmr_port.setToolTip(
             'LabVIEW connects to this TCP port and sends one spectrum per line')
-        self.addr_note = widgets.QLabel(self._fields['gen_addr'] or '—')
+        inst_tabs = widgets.QTabWidget()
+        inst_tabs.setObjectName('instrument_tabs')
+        nmr_tab = widgets.QWidget()
+        nmr_tab.setObjectName('root')
+        nmr_tab_lay = widgets.QFormLayout(nmr_tab)
+        nmr_tab_lay.setContentsMargins(8, 8, 8, 8)
+        nmr_tab_lay.addRow('TCP port', self.nmr_port)
+        inst_tabs.addTab(nmr_tab, 'NMR')
+        gen_tab = widgets.QWidget()
+        gen_tab.setObjectName('root')
+        gen_tab_lay = widgets.QFormLayout(gen_tab)
+        gen_tab_lay.setContentsMargins(8, 8, 8, 8)
+        self.gen_send_mode = widgets.QComboBox()
+        self.gen_send_mode.addItem('SCPI list mode', GEN_MODE_LIST)
+        self.gen_send_mode.addItem('AM/FM modulation (MXG + NI)', GEN_MODE_AM_FM)
+        idx = self.gen_send_mode.findData(cfg.gen_send_mode)
+        self.gen_send_mode.setCurrentIndex(idx if idx >= 0 else 0)
+        self.gen_rf_seconds = self._spin(widgets, cfg.gen_rf_seconds, 0.1, 3600.0, 1.0, 1)
+        self.gen_bin_us = self._spin(widgets, cfg.gen_bin_us, 1.0, 10000.0, 1.0, 1)
+        self.gen_step_us = self._spin(widgets, cfg.gen_step_us, 0.0, 1000.0, 1.0, 1)
+        edit_addr = widgets.QPushButton('Edit generator address...')
+        self.addr_note = widgets.QLabel(self._fields['gen_addr'])
         self.addr_note.setObjectName('muted')
         self.addr_note.setWordWrap(True)
-        edit_addr = widgets.QPushButton('Edit generator...')
-        self.send_btn = widgets.QPushButton('Send program')
+        self.addr_note.setToolTip(self._fields['gen_addr'])
+        self.send_btn = widgets.QPushButton('Send inferred program')
         edit_addr.clicked.connect(lambda: self._edit_field(
-            'gen_addr', 'RF generator', 'host or host:5025', self.addr_note))
+            'gen_addr', 'RF generator', 'host:5025 or MXG VISA resource', self.addr_note))
         self.send_btn.clicked.connect(lambda: self._submit(('send', None)))
+        gen_tab_lay.addRow('Output mode', self.gen_send_mode)
+        gen_tab_lay.addRow(edit_addr)
+        gen_tab_lay.addRow(self.addr_note)
+        gen_tab_lay.addRow('RF on time s', self.gen_rf_seconds)
+        gen_tab_lay.addRow('bin dwell us', self.gen_bin_us)
+        gen_tab_lay.addRow('step us', self.gen_step_us)
+        gen_tab_lay.addRow(self.send_btn)
+        inst_tabs.addTab(gen_tab, 'Generator')
         nmr_lay.addRow(self.mode)
-        nmr_lay.addRow('NMR noise σ', self.nmr_noise)
-        nmr_lay.addRow('NMR port', self.nmr_port)
-        nmr_lay.addRow(edit_addr)
-        nmr_lay.addRow(self.addr_note)
-        nmr_lay.addRow(self.send_btn)
+        nmr_lay.addRow(inst_tabs)
         col.addWidget(nmr_box)
         col.addStretch(1)
 
@@ -138,7 +186,11 @@ class LoopWindow(QtWidgets.QMainWindow):
             self.period, self.rf_delay, self.sweeps, self.sweep_delay, self.sim_step,
             self.ssrf, self.afp, self.dnp, self.nmr_noise,
         )
-        self._live_controls = (self.nmr_port, edit_addr, self.send_btn)
+        self._live_controls = (
+            inst_tabs, self.nmr_port, edit_addr, self.send_btn,
+            self.gen_send_mode, self.gen_rf_seconds, self.gen_bin_us, self.gen_step_us,
+        )
+        self._am_fm_controls = (self.gen_rf_seconds, self.gen_bin_us, self.gen_step_us)
 
         scroll = widgets.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -191,6 +243,10 @@ class LoopWindow(QtWidgets.QMainWindow):
         for widget in (self.ssrf, self.afp, self.dnp):
             widget.toggled.connect(self._push)
         self.mode.toggled.connect(self._on_mode)
+        self.gen_send_mode.currentIndexChanged.connect(self._on_gen_mode)
+        self.gen_send_mode.currentIndexChanged.connect(self._push)
+        for widget in (self.gen_rf_seconds, self.gen_bin_us, self.gen_step_us):
+            widget.valueChanged.connect(self._push)
         self._sync_enabled()
         self.resize(1180, 900)
 
@@ -253,6 +309,10 @@ class LoopWindow(QtWidgets.QMainWindow):
             'instrument': self.mode.isChecked(),
             'nmr_port': int(self.nmr_port.value()),
             'gen_addr': self._fields['gen_addr'],
+            'gen_send_mode': self.gen_send_mode.currentData(),
+            'gen_rf_seconds': float(self.gen_rf_seconds.value()),
+            'gen_bin_us': float(self.gen_bin_us.value()),
+            'gen_step_us': float(self.gen_step_us.value()),
         }
         if self._p0_ready:
             cfg['p0'] = float(self.p0.value())
@@ -293,6 +353,15 @@ class LoopWindow(QtWidgets.QMainWindow):
         self._submit(('mode', bool(live)))
         self._sync_enabled()
 
+    def _on_gen_mode(self, _index=None):
+        self._sync_am_fm_controls()
+
+    def _sync_am_fm_controls(self):
+        live = self.mode.isChecked()
+        am_fm = self.gen_send_mode.currentData() == GEN_MODE_AM_FM
+        for widget in self._am_fm_controls:
+            widget.setEnabled(live and am_fm)
+
     def _edit_field(self, key, title, label, note):
         text, ok = QtWidgets.QInputDialog.getText(
             self, title, label, QtWidgets.QLineEdit.EchoMode.Normal, self._fields[key])
@@ -322,24 +391,24 @@ class LoopWindow(QtWidgets.QMainWindow):
             widget.setEnabled(not live)
         for widget in self._live_controls:
             widget.setEnabled(live)
+        self._sync_am_fm_controls()
         self.p0.setEnabled(not running)
         self.mode.setEnabled(not running)
 
-    def _note(self, snap):
-        if snap['err']:
-            return snap['err'], True
-        if snap['instrument']:
-            listen = snap.get('nmr_listen') or 'NMR socket'
-            tail = snap['sent'] or 'list mode, not sent'
-            return f'{listen}   {tail}', False
-        return snap['burn'], False
+    def _set_error_banner(self, message):
+        text = str(message).strip()
+        if text:
+            self.error_line.setText(f'Error: {text}')
+            self.error_line.show()
+        else:
+            self.error_line.clear()
+            self.error_line.hide()
 
     def apply(self, snap):
         if snap.get('fatal'):
-            self.note.setText(snap['fatal'])
-            self.note.setObjectName('warn')
-            self.note.style().unpolish(self.note)
-            self.note.style().polish(self.note)
+            self._set_error_banner(snap['fatal'])
+            self.status.setText('—')
+            self.status_detail.clear()
             return
         self._paused = bool(snap['paused'])
         self.hold_btn.setText('Run' if self._paused else 'Hold')
@@ -352,14 +421,19 @@ class LoopWindow(QtWidgets.QMainWindow):
             self.mode.blockSignals(True)
             self.mode.setChecked(bool(snap['instrument']))
             self.mode.blockSignals(False)
+        mode = snap.get('gen_send_mode', GEN_MODE_LIST)
+        if self.gen_send_mode.currentData() != mode:
+            self.gen_send_mode.blockSignals(True)
+            idx = self.gen_send_mode.findData(mode)
+            if idx >= 0:
+                self.gen_send_mode.setCurrentIndex(idx)
+            self.gen_send_mode.blockSignals(False)
+        err = str(snap.get('err') or '').strip()
+        self._set_error_banner(err)
         self.status.setText(status_text(snap))
-        text, warn = self._note(snap)
-        self.note.setText(text)
-        name = 'warn' if warn else 'muted'
-        if self.note.objectName() != name:
-            self.note.setObjectName(name)
-            self.note.style().unpolish(self.note)
-            self.note.style().polish(self.note)
+        detail = detail_text(snap)
+        self.status_detail.setText(detail)
+        self.status_detail.setVisible(bool(detail))
         self._draw(snap)
         self._sync_enabled()
 

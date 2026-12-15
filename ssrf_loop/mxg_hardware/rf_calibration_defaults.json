@@ -1,0 +1,16 @@
+{
+  "setup": {
+    "center_mhz": 32.59,
+    "span_khz": 500.0,
+    "rate_hz": 100000.0,
+    "max_dbm": -5.0,
+    "am_depth_db": 10.0,
+    "fm_volts_at_edge": 1.0,
+    "am_volts_max": 1.0
+  },
+  "calibration": {
+    "fm_offset_khz": 0.0,
+    "fm_gain": 1.0,
+    "am_delay_us": 0.0
+  }
+}

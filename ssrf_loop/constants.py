@@ -11,3 +11,6 @@ RF_PROFILE_WEIGHTS = ROOT / 'ssrf_loop/models/rf.pt'
 STEP_DT = 0.015  # playback_dt on the run_v2 frames this LSTM was trained on
 TRACE = 2000
 NMR_PORT = 5100
+
+# Shown in the instrument Generator tab (SCPI list: host:port; AM/FM: set VISA resource).
+DEFAULT_GEN_ADDR = '10.0.0.8:5025'
