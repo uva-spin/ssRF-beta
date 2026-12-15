@@ -10,7 +10,7 @@ from ssrf_realtime.presets import DEFAULT
 
 from ssrf_loop.check import run_gui_check
 from ssrf_loop.clock import check_clock
-from ssrf_loop.constants import ACTOR_WEIGHTS, LSTM_WEIGHTS
+from ssrf_loop.constants import LSTM_WEIGHTS, RF_PROFILE_WEIGHTS
 from ssrf_loop.gui.qss import APP_QSS
 from ssrf_loop.gui.qt_bind import bind_qt
 from ssrf_loop.gui.window import LoopWindow
@@ -39,8 +39,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=_DOC, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--check', action='store_true')
     ap.add_argument('--material', default=DEFAULT)
-    ap.add_argument('--lstm', type=Path, default=LSTM_WEIGHTS)
-    ap.add_argument('--actor', type=Path, default=ACTOR_WEIGHTS)
+    ap.add_argument(
+        '--polarization', '--lstm', type=Path, default=LSTM_WEIGHTS,
+        dest='polarization', help='Polarization LSTM checkpoint (spectrum + step -> P, Q)',
+    )
+    ap.add_argument(
+        '--rf-profile', '--actor', type=Path, default=RF_PROFILE_WEIGHTS,
+        dest='rf_profile', help='RF profile Actor checkpoint (spectrum -> power program)',
+    )
     args = ap.parse_args(argv)
     if args.check:
         check_clock()
@@ -54,6 +60,7 @@ def main(argv=None):
         assert app.styleSheet() == APP_QSS
         print('loop ok')
         return 0
-    win = LoopWindow(None, True, args.material, args.lstm, args.actor)
+    win = LoopWindow(
+        None, True, args.material, args.polarization, args.rf_profile)
     win.show()
     return app.exec()

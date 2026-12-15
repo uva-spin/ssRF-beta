@@ -4,7 +4,6 @@ from collections import deque
 import numpy as np
 import torch
 
-from ml.profile_mlp import predict_programs
 from ssrf_realtime.material_config import MaterialConfig
 from ssrf_realtime.presets import material_path
 
@@ -12,19 +11,20 @@ from ssrf_loop.clock import Clock
 from ssrf_loop.config import Cfg
 from ssrf_loop.constants import STEP_DT, TRACE
 from ssrf_loop.generator import scpi_list, send_scpi
-from ssrf_loop.inference import load_actor, load_lstm, predict_lstm
 from ssrf_loop.nmr import NmrListener, parse_nmr_payload
+from ssrf_loop.polarization import load_polarization_model, predict_polarization
+from ssrf_loop.rf_profile import load_rf_profile, predict_rf_profile
 from ssrf_loop.sim import average_sweeps, coast, play, run_afp, snapshot
 
 
 class LoopEngine:
     """Clocked sim, inference, and SCPI. No widgets."""
 
-    def __init__(self, material, lstm, actor):
+    def __init__(self, material, polarization_ckpt, rf_profile_ckpt):
         self.material = material
         self.cfg = Cfg()
-        self.pq_net, self.pq_stats = load_lstm(lstm)
-        self.actor, self.bounds, self.obs_dim = load_actor(actor)
+        self.polarization_net, self.polarization_stats = load_polarization_model(polarization_ckpt)
+        self.rf_profile, self.rf_bounds, self.obs_dim = load_rf_profile(rf_profile_ckpt)
         self.rng = np.random.default_rng()
         self.nmr = NmrListener()
         self.pq_t = deque(maxlen=TRACE)
@@ -298,26 +298,23 @@ class LoopEngine:
         freq = np.asarray(freq, float)
         if pulse_spec.size != self.obs_dim:
             raise ValueError(f'spectrum {pulse_spec.size} bins, pulse model expects {self.obs_dim}')
-        if observed.size != int(self.pq_stats['num_bins']):
+        if observed.size != int(self.polarization_stats['num_bins']):
             raise ValueError(
-                f'spectrum {observed.size} bins, polarization model expects {self.pq_stats["num_bins"]}'
+                f'spectrum {observed.size} bins, polarization model expects '
+                f'{self.polarization_stats["num_bins"]}'
             )
         t0 = time.perf_counter()
-        p, q, self.step = predict_lstm(self.pq_net, self.pq_stats, observed, self.playback)
+        p, q, self.step = predict_polarization(
+            self.polarization_net, self.polarization_stats, observed, self.playback)
         self.pq_dt = time.perf_counter() - t0
         self.pq = (p, q)
         self.pq_t.append(float(self.model.t))
         self.pq_p.append(p)
         self.pq_q.append(q)
         t1 = time.perf_counter()
-        pred = predict_programs(
-            self.actor, [{'spectrum': pulse_spec}], self.bounds, torch.device('cpu'))[0]
+        powers, duration = predict_rf_profile(
+            self.rf_profile, self.rf_bounds, pulse_spec, torch.device('cpu'))
         self.pulse_dt = time.perf_counter() - t1
-        if isinstance(pred, tuple):
-            powers, duration = pred
-        else:
-            powers, duration = pred, 0.0
-        powers = np.asarray(powers, float)
         if powers.size != freq.size:
             raise ValueError(f'pulse has {powers.size} bins, frequency axis has {freq.size}')
         self.program = {'freq': freq, 'powers': powers, 'duration': float(duration)}

@@ -24,7 +24,7 @@ def run_gui_check(args, QtWidgets):
     assert [len(line) for line in status_text(blank).splitlines()] == [
         len(line) for line in status_text(full).splitlines()
     ]
-    eng = LoopEngine(args.material, args.lstm, args.actor)
+    eng = LoopEngine(args.material, args.polarization, args.rf_profile)
     eng.cfg.rf_delay = 0.0
     eng.cfg.sweep_delay = 10.0
     eng.cfg.sweeps = 1

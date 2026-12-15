@@ -7,11 +7,18 @@ QtCore, QtGui, QtWidgets, _Signal = bind_qt()
 
 
 class LoopWindow(QtWidgets.QMainWindow):
-    def __init__(self, engine, threaded, material=None, lstm=None, actor=None):
+    def __init__(
+        self, engine, threaded, material=None, polarization_ckpt=None, rf_profile_ckpt=None,
+        lstm=None, actor=None,
+    ):
         super().__init__()
         self.setWindowTitle('ssRF loop')
         self.engine = engine
-        self._boot = (material, lstm, actor)
+        if polarization_ckpt is None:
+            polarization_ckpt = lstm
+        if rf_profile_ckpt is None:
+            rf_profile_ckpt = actor
+        self._boot = (material, polarization_ckpt, rf_profile_ckpt)
         self.worker = None
         self.thread = None
         self._pending = None

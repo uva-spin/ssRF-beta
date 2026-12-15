@@ -1,8 +1,13 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LSTM_WEIGHTS = ROOT.parent / 'Spin-1-Manipulation/ml/results/lstm/lstm_v15/lstm_best.pth'
-ACTOR_WEIGHTS = ROOT / 'results/rf_profile_rl_batch_32_v3/actor.pt'
+
+# Polarization inference (Bi-LSTM P/Q), not the RF profile Actor.
+LSTM_WEIGHTS = ROOT / 'ssrf_loop/models/lstm.pth'
+
+# RF power profile (spectrum -> per-bin program), not polarization.
+RF_PROFILE_WEIGHTS = ROOT / 'ssrf_loop/models/rf.pt'
+
 STEP_DT = 0.015  # playback_dt on the run_v2 frames this LSTM was trained on
 TRACE = 2000
 NMR_PORT = 5100

@@ -1,11 +1,15 @@
+"""Polarization inference: spectrum + playback step -> P and Q (Bi-LSTM).
+
+This is not the RF profile model; see ``ssrf_loop.rf_profile`` for the spectrum ->
+per-bin power program.
+"""
 import numpy as np
 import torch
 
-from ml.profile_mlp import Actor
-from ssrf_loop.constants import STEP_DT
+from ssrf_loop.constants import LSTM_WEIGHTS, STEP_DT
 
 
-class LstmPQ(torch.nn.Module):
+class PolarizationLstm(torch.nn.Module):
     """Bidirectional LSTM over frequency bins. Channels are spectrum, then step."""
 
     def __init__(self, input_size, hidden_size, num_layers, dropout):
@@ -31,28 +35,19 @@ def _load_torch(path):
         return torch.load(path, map_location='cpu')
 
 
-def load_lstm(path):
+def load_polarization_model(path=LSTM_WEIGHTS):
     ckpt = _load_torch(path)
     stats = ckpt['stats']
     if stats.get('inputs') != 'spectra,steps':
         raise ValueError(f'{path} inputs are {stats.get("inputs")}, expected spectra,steps')
-    net = LstmPQ(int(ckpt['input_size']), int(ckpt['hidden_size']),
-                 int(ckpt['num_layers']), float(ckpt['dropout']))
+    net = PolarizationLstm(int(ckpt['input_size']), int(ckpt['hidden_size']),
+                           int(ckpt['num_layers']), float(ckpt['dropout']))
     net.load_state_dict(ckpt['model_state_dict'])
     net.eval()
     return net, stats
 
 
-def load_actor(path):
-    ckpt = _load_torch(path)
-    actor = Actor(int(ckpt['obs_dim']), int(ckpt['action_dim']), hidden=int(ckpt['hidden']))
-    actor.load_state_dict(ckpt['state_dict'])
-    actor.eval()
-    bounds = (float(ckpt['u_max']), float(ckpt['t_min']), float(ckpt['t_max']))
-    return actor, bounds, int(ckpt['obs_dim'])
-
-
-def predict_lstm(net, stats, spectrum, elapsed):
+def predict_polarization(net, stats, spectrum, elapsed):
     """Spectrum plus RF-playback seconds since reset / STEP_DT."""
     spec = np.asarray(spectrum, np.float32)
     step = float(elapsed) / STEP_DT
