@@ -1,0 +1,419 @@
+import time
+from collections import deque
+
+import numpy as np
+import torch
+
+from ml.profile_mlp import predict_programs
+from ssrf_realtime.material_config import MaterialConfig
+from ssrf_realtime.presets import material_path
+
+from ssrf_loop.clock import Clock
+from ssrf_loop.config import Cfg
+from ssrf_loop.constants import STEP_DT, TRACE
+from ssrf_loop.generator import scpi_list, send_scpi
+from ssrf_loop.inference import load_actor, load_lstm, predict_lstm
+from ssrf_loop.nmr import NmrListener, parse_nmr_payload
+from ssrf_loop.sim import average_sweeps, coast, play, run_afp, snapshot
+
+
+class LoopEngine:
+    """Clocked sim, inference, and SCPI. No widgets."""
+
+    def __init__(self, material, lstm, actor):
+        self.material = material
+        self.cfg = Cfg()
+        self.pq_net, self.pq_stats = load_lstm(lstm)
+        self.actor, self.bounds, self.obs_dim = load_actor(actor)
+        self.rng = np.random.default_rng()
+        self.nmr = NmrListener()
+        self.pq_t = deque(maxlen=TRACE)
+        self.pq_p = deque(maxlen=TRACE)
+        self.pq_q = deque(maxlen=TRACE)
+        self.paused_at = time.monotonic()
+        self.reset()
+
+    def command(self, name, payload):
+        if name == 'cfg':
+            self.apply_cfg(payload or {})
+        elif name == 'hold':
+            self.hold()
+        elif name == 'run':
+            self.run()
+        elif name == 'reset':
+            self.reset()
+        elif name == 'send':
+            self.send()
+        elif name == 'mode':
+            self.set_mode(bool(payload))
+        else:
+            raise ValueError(f'unknown command {name}')
+
+    def apply_cfg(self, cfg):
+        cfg = dict(cfg)
+        reset = bool(cfg.pop('reset', False))
+        if 'period' in cfg:
+            period = float(cfg['period'])
+            if abs(period - float(self.cfg.period)) > 1e-12:
+                now = self.paused_at if self.cfg.paused else time.monotonic()
+                self.clock.set_period(period, now)
+            self.cfg.period = period
+        for key in ('rf_delay', 'sweep_delay', 'nmr_noise', 'sim_step'):
+            if key in cfg:
+                setattr(self.cfg, key, float(cfg[key]))
+        if 'sweeps' in cfg:
+            self.cfg.sweeps = int(cfg['sweeps'])
+        for key in ('ssrf', 'afp', 'dnp'):
+            if key in cfg:
+                setattr(self.cfg, key, bool(cfg[key]))
+        if 'instrument' in cfg:
+            live = bool(cfg['instrument'])
+            if live != bool(self.cfg.instrument):
+                self.set_mode(live)
+        if 'nmr_port' in cfg:
+            port = int(cfg['nmr_port'])
+            if port != int(self.cfg.nmr_port):
+                self.cfg.nmr_port = port
+                if self.cfg.instrument:
+                    self.nmr.start(port)
+            else:
+                self.cfg.nmr_port = port
+        if 'gen_addr' in cfg:
+            self.cfg.gen_addr = str(cfg['gen_addr'])
+        if 'p0' in cfg:
+            self.cfg.p0 = float(cfg['p0'])
+        if reset:
+            self.reset()
+
+    def hold(self):
+        if self.cfg.paused:
+            return
+        self.paused_at = time.monotonic()
+        self.cfg.paused = True
+
+    def run(self):
+        if not self.cfg.paused:
+            return
+        self.clock.hold(time.monotonic() - self.paused_at)
+        self.cfg.paused = False
+        self.phys_at = time.monotonic()
+
+    def set_mode(self, live):
+        self.cfg.instrument = bool(live)
+        self.acq = None
+        self.readout = None
+        self.nmr_shown = None
+        self.sent = ''
+        self.err = ''
+        self.pq_t.clear()
+        self.pq_p.clear()
+        self.pq_q.clear()
+        if self.cfg.instrument:
+            self.nmr.start(int(self.cfg.nmr_port))
+        else:
+            self.nmr.stop()
+
+    def _new_model(self):
+        mat = MaterialConfig.from_dict(MaterialConfig.load(material_path(self.material)).to_dict())
+        p0 = float(mat.parameters['p0'] if self.cfg.p0 is None else self.cfg.p0)
+        self.cfg.p0 = p0
+        mat.parameters.update(p0=p0, q0=None, rf_enabled=False, dnp_enabled=False, dt=STEP_DT)
+        return mat.make_model(preserve_state=False)
+
+    def reset(self):
+        self.model = self._new_model()
+        self.burn = None
+        self.held = None
+        self.rf_packet = None
+        self.readout = None
+        self.nmr_shown = None
+        self.acq = None
+        self.sent = ''
+        self.program = None
+        self.pq = None
+        self.step = 0.0
+        self.playback = 0.0
+        self.pq_dt = None
+        self.pulse_dt = None
+        self.afp_note = 'AFP off'
+        self.pq_input = 'lineshape, waiting for NMR'
+        self.err = ''
+        self._sweeps_drawn = False
+        self.pq_t.clear()
+        self.pq_p.clear()
+        self.pq_q.clear()
+        self.clock = Clock(float(self.cfg.period), time.monotonic())
+        self.phys_at = time.monotonic()
+        self.nmr.clear()
+        self._infer()
+
+    def tick(self):
+        now = self.paused_at if self.cfg.paused else time.monotonic()
+        if not self.cfg.paused and self.cfg.instrument:
+            try:
+                self._refresh_instrument()
+            except Exception as exc:
+                self.err = str(exc)
+            return
+        if not self.cfg.paused:
+            try:
+                self._advance_physics(now)
+            except Exception as exc:
+                self.cfg.paused = True
+                self.paused_at = time.monotonic()
+                self.err = str(exc)
+            if not self.cfg.paused and self.clock.align(now) is not None:
+                try:
+                    self._on_edge()
+                except Exception as exc:
+                    self.cfg.paused = True
+                    self.paused_at = time.monotonic()
+                    self.err = str(exc)
+            elif self._sweeps_drawn:
+                self._sweeps_drawn = False
+
+    def _advance_physics(self, now):
+        """Integrate from wall time. The loop clock only samples this state."""
+        wall = min(max(0.0, now - self.phys_at), 0.5)  # ponytail: cap a stalled tick at 0.5s
+        self.phys_at = now
+        self._sim(wall * float(self.cfg.sim_step))
+
+    def _on_edge(self):
+        released = []
+        for _edge, kind, payload in self.clock.pop():
+            if kind == 'rf':
+                released.append(payload)
+            elif kind == 'nmr':
+                self.readout = payload
+        for payload in released:
+            self._accept(payload)
+        if released and not self.cfg.instrument:
+            self._start_acq()
+        self._infer()
+
+    def _accept(self, packet):
+        self.rf_packet = packet
+        if self.burn is None:
+            self._begin(packet)
+        else:
+            self.held = packet
+
+    def _begin(self, packet):
+        self.rf_packet = packet
+        self.afp_note = 'AFP off'
+        if self.cfg.afp:
+            n = run_afp(self.model)
+            self.afp_note = f'AFP {n} bins' if n else 'AFP: no Q<0 bins'
+        powers = np.asarray(packet['powers'], float)
+        duration = float(packet['duration'])
+        if self.cfg.ssrf and duration > 0.0 and np.any(powers > 0.0):
+            self.burn = [powers, duration]
+        else:
+            self.burn = None
+
+    def _sim(self, step):
+        remain = float(step)
+        while remain > 1e-4:
+            if self.acq is None:
+                self._integrate(remain)
+                return
+            gap = float(self.acq['next']) - float(self.model.t)
+            if gap <= 1e-4:
+                self._take_sweep()
+                continue
+            chunk = min(remain, gap)
+            self._integrate(chunk)
+            remain -= chunk
+            if self.acq is not None and float(self.model.t) + 1e-9 >= float(self.acq['next']):
+                self._take_sweep()
+
+    def _start_acq(self):
+        n = int(self.cfg.sweeps)
+        dt = float(self.cfg.sweep_delay)
+        if n < 1:
+            raise ValueError('Sweeps must be at least 1')
+        if dt <= 0.0:
+            raise ValueError('Sweep delay must be positive')
+        freq, _y = snapshot(self.model)
+        self.acq = {
+            'n': 0, 'need': n, 'acc': None, 'dt': dt,
+            'next': float(self.model.t) + dt,
+            'freq': np.asarray(freq, float),
+        }
+
+    def _take_sweep(self):
+        acq = self.acq
+        _freq, y = snapshot(self.model)
+        y = average_sweeps([y], self.cfg.nmr_noise, self.rng)
+        acq['acc'] = y if acq['acc'] is None else acq['acc'] + y
+        acq['n'] += 1
+        acq['next'] += float(acq['dt'])
+        if acq['n'] >= acq['need']:
+            self.nmr_shown = {
+                'freq': acq['freq'], 'y': acq['acc'] / acq['n'], 't': float(self.model.t),
+            }
+            self.readout = dict(self.nmr_shown)
+            self.acq = None
+            self._sweeps_drawn = True
+
+    def _integrate(self, step):
+        step = float(step)
+        if step <= 1e-4:
+            return
+        dnp = self.cfg.dnp
+        if self.burn is not None and not self.cfg.ssrf:
+            self.burn = None
+        if self.burn is not None and self.burn[1] <= 1e-4:
+            self.burn = None
+            held, self.held = self.held, None
+            if held is not None:
+                self._begin(held)
+        if self.burn is not None:
+            chunk = min(step, self.burn[1])
+            play(self.model, self.burn[0], chunk, dnp)
+            self.burn[1] -= chunk
+            self.playback += chunk
+            step -= chunk
+            if self.burn[1] <= 1e-4:
+                self.burn = None
+                held, self.held = self.held, None
+                if held is not None:
+                    self._begin(held)
+        if step > 0.0:
+            coast(self.model, step, dnp)
+
+    def _infer(self):
+        freq, total = snapshot(self.model)
+        if self.readout is None:
+            observed = np.asarray(total, float)
+            self.pq_input = 'lineshape, waiting for NMR'
+        else:
+            observed = np.asarray(self.readout['y'], float)
+            self.pq_input = f"NMR average of {int(self.cfg.sweeps)} sweeps"
+        self._apply_models(observed, total, freq, enqueue=True)
+
+    def _apply_models(self, observed, pulse_spec, freq, enqueue):
+        observed = np.asarray(observed, float)
+        pulse_spec = np.asarray(pulse_spec, float)
+        freq = np.asarray(freq, float)
+        if pulse_spec.size != self.obs_dim:
+            raise ValueError(f'spectrum {pulse_spec.size} bins, pulse model expects {self.obs_dim}')
+        if observed.size != int(self.pq_stats['num_bins']):
+            raise ValueError(
+                f'spectrum {observed.size} bins, polarization model expects {self.pq_stats["num_bins"]}'
+            )
+        t0 = time.perf_counter()
+        p, q, self.step = predict_lstm(self.pq_net, self.pq_stats, observed, self.playback)
+        self.pq_dt = time.perf_counter() - t0
+        self.pq = (p, q)
+        self.pq_t.append(float(self.model.t))
+        self.pq_p.append(p)
+        self.pq_q.append(q)
+        t1 = time.perf_counter()
+        pred = predict_programs(
+            self.actor, [{'spectrum': pulse_spec}], self.bounds, torch.device('cpu'))[0]
+        self.pulse_dt = time.perf_counter() - t1
+        if isinstance(pred, tuple):
+            powers, duration = pred
+        else:
+            powers, duration = pred, 0.0
+        powers = np.asarray(powers, float)
+        if powers.size != freq.size:
+            raise ValueError(f'pulse has {powers.size} bins, frequency axis has {freq.size}')
+        self.program = {'freq': freq, 'powers': powers, 'duration': float(duration)}
+        if enqueue:
+            self.clock.enqueue(self.cfg.rf_delay, 'rf', {
+                'powers': powers.copy(), 'duration': float(duration),
+            })
+
+    def _refresh_instrument(self):
+        """Infer only when LabVIEW has sent a new spectrum. Otherwise keep waiting."""
+        self.nmr.start(int(self.cfg.nmr_port))
+        listen_err = self.nmr.error()
+        payload = self.nmr.take()
+        if payload is None:
+            if listen_err:
+                self.err = listen_err
+            elif self.err.startswith('NMR listen'):
+                self.err = ''
+            if self.readout is None and not self.err:
+                port = self.nmr.bound_port() or int(self.cfg.nmr_port)
+                self.pq_input = f'waiting for NMR :{port}'
+            return
+        freq, _y = snapshot(self.model)
+        try:
+            freq, y = parse_nmr_payload(payload, self.obs_dim, freq)
+        except ValueError as exc:
+            self.err = str(exc)
+            return
+        self.readout = {'freq': freq, 'y': y, 't': float(self.model.t)}
+        self.nmr_shown = self.readout
+        self.pq_input = 'NMR socket'
+        self.err = ''
+        self._apply_models(y, y, freq, enqueue=False)
+
+    def send(self):
+        try:
+            if self.program is None:
+                raise ValueError('No pulse program yet')
+            host, port = send_scpi(self.cfg.gen_addr, scpi_list(
+                self.program['freq'], self.program['powers'], self.program['duration']))
+        except Exception as exc:
+            self.err = str(exc)
+            self.sent = ''
+            return
+        self.err = ''
+        self.sent = f'sent list to {host}:{port}'
+
+    def snapshot(self):
+        now = self.paused_at if self.cfg.paused else time.monotonic()
+        nmr = self.nmr_shown
+        prog = self.program
+        true = self.model.polarizations()
+        burn = 'idle' if self.burn is None else f'playing {self.burn[1]:.2f} s left'
+        if self.held is not None:
+            burn += ', newer program waiting'
+        if not self.cfg.instrument:
+            burn = f'{self.afp_note}  {burn}'
+        return {
+            'edge': int(self.clock.edge),
+            'rf_pending': int(self.clock.pending('rf')),
+            'rf_eta': self.clock.eta('rf', now),
+            'nmr_pending': int(self.clock.pending('nmr')),
+            'nmr_eta': self.clock.eta('nmr', now),
+            'acq_n': None if self.acq is None else int(self.acq['n']),
+            'acq_need': None if self.acq is None else int(self.acq['need']),
+            'pq': None if self.pq is None else (float(self.pq[0]), float(self.pq[1])),
+            'true_p': float(true['P']),
+            'true_q': float(true['Q']),
+            'pq_dt': self.pq_dt,
+            'pulse_dt': self.pulse_dt,
+            'rf_delay': float(self.cfg.rf_delay),
+            'nmr_noise': float(self.cfg.nmr_noise),
+            'nmr_freq': None if nmr is None else np.asarray(nmr['freq'], float).copy(),
+            'nmr_y': None if nmr is None else np.asarray(nmr['y'], float).copy(),
+            'nmr_t': None if nmr is None else float(nmr['t']),
+            'prog_freq': None if prog is None else np.asarray(prog['freq'], float).copy(),
+            'prog_y': None if prog is None else np.asarray(prog['powers'], float).copy(),
+            'prog_duration': None if prog is None else float(prog['duration']),
+            'pq_t': [float(v) for v in self.pq_t],
+            'pq_p': [float(v) for v in self.pq_p],
+            'pq_q': [float(v) for v in self.pq_q],
+            'paused': bool(self.cfg.paused),
+            'instrument': bool(self.cfg.instrument),
+            'nmr_listen': self._nmr_listen(),
+            'err': str(self.err),
+            'sent': str(self.sent),
+            'burn': burn,
+            'p0': float(self.model.params.p0),
+            'pq_input': self.pq_input,
+        }
+
+    def _nmr_listen(self):
+        if not self.cfg.instrument:
+            return ''
+        err = self.nmr.error()
+        if err:
+            return err
+        port = self.nmr.bound_port() or int(self.cfg.nmr_port)
+        return f'listening :{port}'

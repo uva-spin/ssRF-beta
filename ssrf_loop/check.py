@@ -1,0 +1,135 @@
+import math
+import socket
+import time
+
+import numpy as np
+
+from ssrf_loop.constants import STEP_DT
+from ssrf_loop.engine import LoopEngine
+from ssrf_loop.gui.window import LoopWindow
+from ssrf_loop.sim import snapshot
+from ssrf_loop.status import status_text
+
+
+def run_gui_check(args, QtWidgets):
+    blank = dict(
+        edge=1, rf_pending=1, rf_eta=None, nmr_pending=0, nmr_eta=None,
+        acq_n=None, acq_need=None, pq=None, true_p=0.1, true_q=-0.2,
+        pq_dt=None, pulse_dt=None, rf_delay=0.4,
+    )
+    full = dict(
+        blank, rf_eta=0.4, nmr_eta=12.0, acq_n=3, acq_need=8, pq=(0.12, -0.034),
+        pq_dt=0.0005, pulse_dt=0.012, rf_delay=1.25, true_p=-0.5, true_q=0.25,
+    )
+    assert [len(line) for line in status_text(blank).splitlines()] == [
+        len(line) for line in status_text(full).splitlines()
+    ]
+    eng = LoopEngine(args.material, args.lstm, args.actor)
+    eng.cfg.rf_delay = 0.0
+    eng.cfg.sweep_delay = 10.0
+    eng.cfg.sweeps = 1
+    eng.cfg.sim_step = 0.06
+    eng.cfg.ssrf = True
+    eng.reset()
+    win = LoopWindow(eng, False)
+    assert win.styleSheet() == '' and win.status.styleSheet() == ''
+    titles = {box.title() for box in win.findChildren(QtWidgets.QGroupBox)}
+    assert {'Run / Hold / Reset', 'Delays & Clock', 'ss-RF / AFP', 'NMR source'} <= titles
+    assert win.findChildren(QtWidgets.QSplitter)
+    assert eng.pq is not None and math.isfinite(eng.pq[0]) and math.isfinite(eng.pq[1])
+    assert 'true P' in win.status.text() and 'true Q' in win.status.text()
+    assert eng.clock.pending('rf') == 1
+    eng.clock.edge = 1
+    t_before = float(eng.model.t)
+    eng._on_edge()
+    assert float(eng.model.t) == t_before
+    assert eng.clock.pending('nmr') == 0 and eng.acq is not None and eng.acq['n'] == 0
+    eng.clock.edge = 2
+    eng._on_edge()
+    assert float(eng.model.t) == t_before
+    assert abs(float(eng.model.params.dt) - STEP_DT) < 1e-15
+    assert eng.step == 0.0
+    eng._sim(0.06)
+    assert abs(float(eng.model.t) - t_before - 0.06) < 1e-9
+    assert abs(eng.playback - 0.06) < 1e-9
+    eng._infer()
+    assert abs(eng.step - 0.06 / STEP_DT) < 1e-6
+    assert eng.readout is None and eng.acq['n'] == 0
+    assert len(eng.pq_t) >= 3
+    assert eng.pq_dt >= 0.0 and eng.pulse_dt >= 0.0
+    win.apply(eng.snapshot())
+    text = win.status.text()
+    assert 'P/Q infer' in text and 'program infer' in text and 'send' in text and 'ms' in text
+    assert 'edge' in text and 'RF' in text and 'NMR' in text
+    remain = float(eng.burn[1])
+    played = eng.playback + remain
+    eng.held = None
+    eng._sim(remain + 0.25)
+    assert eng.burn is None and abs(eng.playback - played) < 1e-6
+    eng._infer()
+    assert abs(eng.step - played / STEP_DT) < 1e-4
+    eng._sim(0.3)
+    assert abs(eng.playback - played) < 1e-6
+    eng._begin({'powers': np.full(eng.obs_dim, 0.01), 'duration': 1.0})
+    assert abs(eng.playback - played) < 1e-6
+    eng._sim(0.15)
+    assert abs(eng.playback - played - 0.15) < 1e-6
+    eng._infer()
+    assert abs(eng.step - eng.playback / STEP_DT) < 1e-4
+    assert math.isfinite(eng.pq[0]) and math.isfinite(eng.pq[1])
+    eng.cfg.nmr_noise = 0.05
+    eng.cfg.sweeps = 2
+    eng.cfg.sweep_delay = 0.01
+    clean = snapshot(eng.model)[1].copy()
+    eng._start_acq()
+    eng._sim(0.02)
+    win.apply(eng.snapshot())
+    shown = np.asarray(win.ax_s.lines[0].get_ydata(), float)
+    assert eng.readout is not None and shown.shape == clean.shape
+    assert not np.allclose(shown, clean)
+    assert 'NMR average' in win.ax_s.get_title() and '0.05' in win.ax_s.get_title()
+    eng.cfg.nmr_port = 0
+    eng.set_mode(True)
+    deadline = time.monotonic() + 2.0
+    while eng.nmr.bound_port() is None and time.monotonic() < deadline:
+        if eng.nmr.error():
+            raise AssertionError(eng.nmr.error())
+        time.sleep(0.01)
+    assert eng.nmr.bound_port()
+    eng._refresh_instrument()
+    assert eng.pq_input.startswith('waiting for NMR')
+    vals = np.linspace(0.01, 0.02, eng.obs_dim)
+    with socket.create_connection(('127.0.0.1', eng.nmr.bound_port()), timeout=2) as sock:
+        sock.sendall((','.join(repr(float(v)) for v in vals) + '\n').encode())
+        got = None
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            eng._refresh_instrument()
+            if eng.pq_input == 'NMR socket':
+                got = np.asarray(eng.readout['y'], float)
+                break
+            time.sleep(0.01)
+    assert got is not None and np.allclose(got, vals)
+    eng._refresh_instrument()
+    assert eng.pq_input == 'NMR socket' and eng.err == ''
+    eng.cfg.gen_addr = ''
+    eng.send()
+    assert 'empty' in eng.err.lower()
+    win.apply(eng.snapshot())
+    assert 'empty' in win.note.text().lower()
+    eng.set_mode(False)
+    win.apply(eng.snapshot())
+    if abs(win.p0.value() - 0.30) < 1e-12:
+        win.p0.setValue(0.0)
+    win.p0.setValue(0.30)
+    assert eng.step == 0.0
+    assert abs(float(eng.model.params.p0) - 0.30) < 1e-9
+    assert len(win.ax_s.lines[0].get_xdata()) == 0
+    assert not win.p0.isEnabled()
+    win.mode.setChecked(True)
+    assert not win.period.isEnabled() and win.send_btn.isEnabled()
+    win.mode.setChecked(False)
+    assert win.period.isEnabled() and not win.send_btn.isEnabled()
+    win.hold_btn.click()
+    assert win.p0.isEnabled()
+    win.close()
