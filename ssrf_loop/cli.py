@@ -10,6 +10,7 @@ from ssrf_realtime.presets import DEFAULT
 
 from ssrf_loop.check import run_gui_check
 from ssrf_loop.clock import check_clock
+from ssrf_loop.rf_profile import check_rf_profile_utils
 from ssrf_loop.constants import LSTM_WEIGHTS, RF_PROFILE_WEIGHTS
 from ssrf_loop.gui.qss import APP_QSS
 from ssrf_loop.gui.qt_bind import bind_qt
@@ -50,6 +51,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.check:
         check_clock()
+        check_rf_profile_utils()
         print('clock ok')
     _QtCore, _QtGui, QtWidgets, _Signal = bind_qt()
 

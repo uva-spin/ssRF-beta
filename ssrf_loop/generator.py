@@ -2,6 +2,7 @@
 import socket
 
 from ssrf_loop.mxg_hardware.playback import MxgPlaybackError, play_power_profile, stop_playback
+from ssrf_loop.rf_profile import trim_rf_program
 
 GEN_MODE_LIST = 'list'
 GEN_MODE_AM_FM = 'am_fm'
@@ -78,6 +79,9 @@ def send_am_fm_program(program, u_max, seconds, bin_us, step_us, mxg_address):
 
 
 def send_program(mode, address, program, *, u_max, seconds=30.0, bin_us=51.0, step_us=15.0):
+    program = trim_rf_program(program, u_max)
+    if program['powers'].size == 0:
+        raise ValueError('No RF bins above the power cut; nothing to send')
     mode = str(mode or GEN_MODE_LIST).strip().lower()
     if mode == GEN_MODE_LIST:
         return send_list_program(address, program)

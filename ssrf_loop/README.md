@@ -28,7 +28,7 @@ Enable **Instrument loop** in the GUI. Use the **NMR** tab for the LabVIEW socke
 |--------|------|
 | `engine.py` | `LoopEngine`: clock, sim, inference, send |
 | `polarization.py` | Bi-LSTM: spectrum + playback step → P, Q |
-| `rf_profile.py` | Actor: spectrum → per-bin powers + duration |
+| `rf_profile.py` | Actor: spectrum → per-bin powers + duration; RF power cut on apply |
 | `generator.py` | SCPI **list mode** or **AM/FM** via `mxg_hardware/` |
 | `nmr.py` | TCP server for one spectrum per line from LabVIEW |
 | `clock.py` | Discrete loop clock and RF/NMR delay queues |
@@ -41,11 +41,21 @@ Enable **Instrument loop** in the GUI. Use the **NMR** tab for the LabVIEW socke
 
 With instrument loop on, connect to `host:NMR_PORT` and send one spectrum per line (comma/tab/space separated intensities, length = model bins, newline terminated). The loop infers on each new line and waits for the next.
 
+## RF power cut (apply time)
+
+Most inferred bins are near zero. Before RF is **applied** (sim ss-RF burn or generator send), bins with power ≤ `RF_BIN_POWER_CUT_REL × u_max` are dropped (`constants.py`, default **1%** of the Actor’s `u_max`).
+
+- **GUI plot** — full Actor output (all bins).
+- **Simulation** — sub-threshold bins are zeroed, then `synchronized_program` skips non-positive bins as usual.
+- **Generator** — sub-threshold bins are **removed** from the list or AM/FM waveform so SCPI list length and card playback time shrink with the active bins only.
+
+Helpers: `zero_weak_rf_bins`, `trim_rf_program` in `rf_profile.py`. Tune `RF_BIN_POWER_CUT_REL` in `constants.py`.
+
 ## Generator output
 
 On the **Generator** tab (instrument mode only):
 
-1. **SCPI list mode** — `host:5025` (or VISA-style address): uploads `SOUR:LIST:FREQ/POW/DWEL` from the inferred program.
+1. **SCPI list mode** — default `10.0.0.8:5025` (or edit address / VISA-style string): uploads `SOUR:LIST:FREQ/POW/DWEL` from the inferred program after the power cut.
 2. **AM/FM modulation (MXG + NI)** — VISA address for the MXG; NI `ao0`/`ao1` drive FM/AM per `run_power_profile.py`. Requires `pyvisa` and `nidaqmx`. Timing: RF on time, bin dwell µs, step µs. Edit `mxg_hardware/rf_calibration_defaults.json` for centre frequency, span, and limits.
 
 ## Tests

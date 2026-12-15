@@ -14,3 +14,6 @@ NMR_PORT = 5100
 
 # Shown in the instrument Generator tab (SCPI list: host:port; AM/FM: set VISA resource).
 DEFAULT_GEN_ADDR = '10.0.0.8:5025'
+
+# Bins with power <= rel_cut * u_max are omitted on RF apply (list / AM-FM) and zeroed in sim.
+RF_BIN_POWER_CUT_REL = 0.01

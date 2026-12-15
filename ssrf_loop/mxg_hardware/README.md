@@ -38,6 +38,8 @@ Overrides: `--offset`, `--center`, `--span`, `--address` (MXG VISA resource).
 
 In `run_loop.py`, enable **Instrument loop** → **Generator** tab → **AM/FM modulation (MXG + NI)**. **Send inferred program** maps the current Actor output (R-axis frequencies → MHz via calibration span, relative powers → dBm) through `profile_to_drive` / `build_waveforms` and starts playback in a background thread for **RF on time** seconds.
 
+Before send, `generator.send_program()` applies the same **power cut** as list mode (`RF_BIN_POWER_CUT_REL` in `../constants.py`): bins at or below 1% of `u_max` are omitted so the FM/AM waveform only steps through bins that carry meaningful power.
+
 Generator address field should be the **MXG VISA resource** (for example `TCPIP0::10.0.0.8::inst0::INSTR`), not `host:5025`.
 
 ## Dependencies

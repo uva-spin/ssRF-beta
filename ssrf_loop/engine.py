@@ -13,7 +13,7 @@ from ssrf_loop.constants import STEP_DT, TRACE
 from ssrf_loop.generator import send_program, stop_generator_output
 from ssrf_loop.nmr import NmrListener, parse_nmr_payload
 from ssrf_loop.polarization import load_polarization_model, predict_polarization
-from ssrf_loop.rf_profile import load_rf_profile, predict_rf_profile
+from ssrf_loop.rf_profile import load_rf_profile, predict_rf_profile, zero_weak_rf_bins
 from ssrf_loop.sim import average_sweeps, coast, play, run_afp, snapshot
 
 
@@ -213,7 +213,7 @@ class LoopEngine:
         if self.cfg.afp:
             n = run_afp(self.model)
             self.afp_note = f'AFP {n} bins' if n else 'AFP: no Q<0 bins'
-        powers = np.asarray(packet['powers'], float)
+        powers = zero_weak_rf_bins(packet['powers'], self.rf_bounds[0])
         duration = float(packet['duration'])
         if self.cfg.ssrf and duration > 0.0 and np.any(powers > 0.0):
             self.burn = [powers, duration]
