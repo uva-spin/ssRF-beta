@@ -22,18 +22,20 @@ Weights live in `models/` (`lstm.pth` for P/Q, `rf.pt` for the power profile). O
 
 Enable **Instrument loop** in the GUI. Use the **NMR** tab for the LabVIEW socket; use the **Generator** tab to choose output mode and send the current inferred program.
 
+A second window (**live signal**) shows the true material lineshape and monitor-bin intensities on every physics integration step. That path is independent of the clocked RF/NMR loop (which only snapshots inference and noisy NMR on cycle boundaries).
+
 ## Layout
 
 | Module | Role |
 |--------|------|
 | `engine.py` | `LoopEngine`: clock, sim, inference, send |
-| `polarization.py` | Bi-LSTM: spectrum + playback step → P, Q |
+| `polarization.py` | Bi-LSTM: spectrum → P, Q (optional step channel if checkpoint includes it) |
 | `rf_profile.py` | Actor: spectrum → per-bin powers + duration; RF power cut on apply |
 | `generator.py` | SCPI **list mode** or **AM/FM** via `mxg_hardware/` |
 | `nmr.py` | TCP server for one spectrum per line from LabVIEW |
 | `clock.py` | Discrete loop clock and RF/NMR delay queues |
 | `sim.py` | Material playback (ss-RF burn, coast, AFP hook) |
-| `gui/` | Qt window and worker thread |
+| `gui/` | Qt control window, live signal window, and worker thread |
 | `mxg_hardware/` | MXG + NI card AM/FM path ([README](mxg_hardware/README.md)) |
 | `run_power_profile.py` | Standalone CLI for CSV → MXG AM/FM (no GUI) |
 

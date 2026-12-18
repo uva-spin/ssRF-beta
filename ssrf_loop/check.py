@@ -7,6 +7,8 @@ import numpy as np
 from ssrf_loop.constants import STEP_DT
 from ssrf_loop.engine import LoopEngine
 from ssrf_loop.gui.window import LoopWindow
+from ssrf_loop.rl.actions import LoopAction
+from ssrf_loop.rl.env import EnvConfig, FrozenModels, LoopControlEnv
 from ssrf_loop.sim import snapshot
 from ssrf_loop.status import status_text
 
@@ -30,6 +32,8 @@ def run_gui_check(args, QtWidgets):
     eng.cfg.ssrf = True
     eng.reset()
     win = LoopWindow(eng, False)
+    assert abs(win.nmr_overhead.value() - 0.075) < 1e-12
+    assert win.rf_delay_std.value() == 0.0 and win.sweep_delay_std.value() == 0.0
     assert win.styleSheet() == '' and win.status.styleSheet() == ''
     titles = {box.title() for box in win.findChildren(QtWidgets.QGroupBox)}
     assert {'Run / Hold / Reset', 'Delays & Clock', 'ss-RF / AFP', 'Instrument (experimental)'} <= titles
@@ -49,6 +53,8 @@ def run_gui_check(args, QtWidgets):
     assert eng.step == 0.0
     eng._sim(0.06)
     assert abs(float(eng.model.t) - t_before - 0.06) < 1e-9
+    snap_live = eng.snapshot()
+    assert snap_live['live_y'] is not None and len(snap_live['live_trace_t']) >= 1
     assert abs(eng.playback - 0.06) < 1e-9
     eng._infer()
     assert abs(eng.step - 0.06 / STEP_DT) < 1e-6
@@ -78,6 +84,8 @@ def run_gui_check(args, QtWidgets):
     eng.cfg.nmr_noise = 0.05
     eng.cfg.sweeps = 2
     eng.cfg.sweep_delay = 0.01
+    eng.cfg.sweep_delay_std = 0.0
+    eng.cfg.nmr_overhead = 0.0
     clean = snapshot(eng.model)[1].copy()
     eng._start_acq()
     eng._sim(0.02)
@@ -86,6 +94,27 @@ def run_gui_check(args, QtWidgets):
     assert eng.readout is not None and shown.shape == clean.shape
     assert not np.allclose(shown, clean)
     assert 'NMR average' in win.ax_s.get_title() and '0.05' in win.ax_s.get_title()
+    eng.cfg.nmr_noise = 0.0
+    eng.cfg.sweeps = 1
+    eng.cfg.sweep_delay = 0.02
+    eng.cfg.sweep_delay_std = 0.0
+    eng.cfg.nmr_overhead = 0.075
+    eng.readout = None
+    t_acq = float(eng.model.t)
+    eng._start_acq()
+    eng._sim(0.02)
+    assert eng.readout is None and eng.acq is not None and eng.acq['n'] == 1 and eng.acq['settle']
+    eng._sim(0.075)
+    assert eng.readout is not None and abs(float(eng.model.t) - t_acq - 0.095) < 1e-9
+    assert eng._gauss_delay(0.4, 0.0) == 0.4
+
+    class _NegRng:
+        def normal(self, _mean, _std):
+            return -1.0
+
+    eng.rng = _NegRng()
+    assert eng._gauss_delay(0.4, 0.2) == 0.0
+    eng.rng = np.random.default_rng()
     eng.cfg.nmr_port = 0
     eng.set_mode(True)
     deadline = time.monotonic() + 2.0
@@ -132,3 +161,30 @@ def run_gui_check(args, QtWidgets):
     win.hold_btn.click()
     assert win.p0.isEnabled()
     win.close()
+
+    frozen = FrozenModels(
+        polarization_net=eng.polarization_net,
+        polarization_stats=eng.polarization_stats,
+        rf_profile=eng.rf_profile,
+        rf_bounds=eng.rf_bounds,
+        obs_dim=eng.obs_dim,
+    )
+    rl_env = LoopControlEnv(
+        EnvConfig(
+            material=args.material,
+            max_steps=2,
+            history_prob=0.0,
+            max_program_duration=0.1,
+            normal_rf_delay=0.05,
+            alarm_timeout_s=0.1,
+            seed=0,
+        ),
+        models=frozen,
+    )
+    rl_obs0, _ = rl_env.reset(seed=0, p0=0.45, apply_history=False)
+    rl_obs1, rl_rew, rl_done, rl_info = rl_env.step(
+        LoopAction(dnp=True, rf_region='peak', alarm=False)
+    )
+    assert rl_obs0.shape == rl_obs1.shape == (rl_env.obs_dim,)
+    assert np.all(np.isfinite(rl_obs1)) and math.isfinite(rl_rew) and not rl_done
+    assert math.isfinite(rl_info['true_q'])

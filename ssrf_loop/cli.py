@@ -42,7 +42,7 @@ def main(argv=None):
     ap.add_argument('--material', default=DEFAULT)
     ap.add_argument(
         '--polarization', '--lstm', type=Path, default=LSTM_WEIGHTS,
-        dest='polarization', help='Polarization LSTM checkpoint (spectrum + step -> P, Q)',
+        dest='polarization', help='Polarization LSTM checkpoint (spectrum [+ step] -> P, Q)',
     )
     ap.add_argument(
         '--rf-profile', '--actor', type=Path, default=RF_PROFILE_WEIGHTS,

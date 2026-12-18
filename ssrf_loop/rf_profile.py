@@ -1,7 +1,7 @@
 """RF profile inference: spectrum -> per-bin powers and duration (trained Actor).
 
 This is not the polarization LSTM; see ``ssrf_loop.polarization`` for P and Q from
-spectrum and playback step.
+spectrum (no step channel for the bundled polarization model).
 """
 import numpy as np
 import torch

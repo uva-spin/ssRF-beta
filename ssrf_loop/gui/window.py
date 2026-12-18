@@ -1,7 +1,8 @@
 from ssrf_loop.config import Cfg
 from ssrf_loop.constants import DEFAULT_GEN_ADDR
-from ssrf_loop.generator import GEN_MODE_AM_FM, GEN_MODE_LIST
+from ssrf_loop.generator import GEN_MODE_MXG, GEN_MODE_TCP, GEN_MODE_UNH, normalize_gen_mode
 from ssrf_loop.gui.qt_bind import bind_qt
+from ssrf_loop.gui.evolution_window import SignalEvolutionWindow
 from ssrf_loop.gui.worker import LoopWorker
 from ssrf_loop.status import detail_text, ms_text, status_text
 
@@ -38,6 +39,8 @@ class LoopWindow(QtWidgets.QMainWindow):
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
         from matplotlib.figure import Figure
         self._build(QtCore, QtGui, QtWidgets, FigureCanvas, Figure)
+        self.evolution = SignalEvolutionWindow(self._submit)
+        self.evolution.show()
         if threaded:
             self._start_thread()
         else:
@@ -86,6 +89,7 @@ class LoopWindow(QtWidgets.QMainWindow):
         col = widgets.QVBoxLayout(controls)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(12)
+        cfg = Cfg() if self.engine is None else self.engine.cfg
 
         run_box, run_lay = self._group(widgets, 'Run / Hold / Reset')
         row = widgets.QHBoxLayout()
@@ -96,27 +100,57 @@ class LoopWindow(QtWidgets.QMainWindow):
         self.reset_btn.clicked.connect(self._on_reset)
         row.addWidget(self.hold_btn)
         row.addWidget(self.reset_btn)
+        row.addSpacing(12)
+        self.mode = widgets.QCheckBox('Instrument loop')
+        self.mode.setChecked(bool(cfg.instrument))
+        self.mode.setToolTip(
+            'Live NMR socket + RF generator (simulation delays and sweeps are ignored)')
+        row.addWidget(self.mode)
         row.addStretch(1)
         run_lay.addRow(row)
+        proto_row = widgets.QHBoxLayout()
+        proto_row.setSpacing(8)
+        proto_lbl = widgets.QLabel('RF protocol')
+        proto_lbl.setToolTip('How inferred programs are sent to the RF generator')
+        self.gen_send_mode = widgets.QComboBox()
+        self.gen_send_mode.addItem('TCP — SCPI list mode', GEN_MODE_TCP)
+        self.gen_send_mode.addItem('MXG — AM/FM via NI DAC', GEN_MODE_MXG)
+        self.gen_send_mode.addItem('UNH — placeholder (coming soon)', GEN_MODE_UNH)
+        idx = self.gen_send_mode.findData(normalize_gen_mode(cfg.gen_send_mode))
+        self.gen_send_mode.setCurrentIndex(idx if idx >= 0 else 0)
+        proto_row.addWidget(proto_lbl)
+        proto_row.addWidget(self.gen_send_mode, 1)
+        run_lay.addRow(proto_row)
         self.p0 = self._spin(widgets, 0.0, -0.99, 0.99, 0.01, 3)
         run_lay.addRow('initial P', self.p0)
         col.addWidget(run_box)
 
         delay_box, delay_lay = self._group(widgets, 'Delays & Clock')
-        cfg = Cfg() if self.engine is None else self.engine.cfg
         self.period = self._spin(widgets, cfg.period, 0.05, 30, 0.05, 2)
         self.rf_delay = self._spin(widgets, cfg.rf_delay, 0, 120, 0.1, 2)
+        self.rf_delay_std = self._spin(widgets, cfg.rf_delay_std, 0, 30, 0.01, 3)
+        self.rf_delay_std.setToolTip(
+            'Each program draws the send delay from N(mean, σ). Negative draws become 0.')
         self.sweeps = widgets.QSpinBox()
         self.sweeps.setRange(1, 10000)
         self.sweeps.setValue(int(cfg.sweeps))
         self.sweep_delay = self._spin(widgets, cfg.sweep_delay, 0.001, 30, 0.005, 3)
+        self.sweep_delay_std = self._spin(widgets, cfg.sweep_delay_std, 0, 30, 0.001, 3)
+        self.sweep_delay_std.setToolTip(
+            'Each sweep draws its delay from N(mean, σ). Negative draws become 0.')
+        self.nmr_overhead = self._spin(widgets, cfg.nmr_overhead, 0, 30, 0.005, 3)
+        self.nmr_overhead.setToolTip(
+            'Constant delay after the last sweep, once per acquisition. Not random.')
         self.sim_step = self._spin(widgets, cfg.sim_step, 0.0, 30, 0.1, 2)
         self.nmr_noise = self._spin(widgets, cfg.nmr_noise, 0.0, 1.0, 0.0001, 4)
         self.nmr_noise.setToolTip('Gaussian noise added to simulated NMR sweeps only')
         delay_lay.addRow('clock s', self.period)
         delay_lay.addRow('send to generator s', self.rf_delay)
+        delay_lay.addRow('send σ s', self.rf_delay_std)
         delay_lay.addRow('sweeps', self.sweeps)
         delay_lay.addRow('sweep delay s', self.sweep_delay)
+        delay_lay.addRow('sweep σ s', self.sweep_delay_std)
+        delay_lay.addRow('after sweeps s', self.nmr_overhead)
         delay_lay.addRow('NMR noise σ', self.nmr_noise)
         delay_lay.addRow('sim s / s', self.sim_step)
         col.addWidget(delay_box)
@@ -133,8 +167,6 @@ class LoopWindow(QtWidgets.QMainWindow):
         col.addWidget(rf_box)
 
         nmr_box, nmr_lay = self._group(widgets, 'Instrument (experimental)')
-        self.mode = widgets.QCheckBox('Instrument loop')
-        self.mode.setChecked(bool(cfg.instrument))
         self.nmr_port = widgets.QSpinBox()
         self.nmr_port.setRange(1, 65535)
         self.nmr_port.setValue(int(cfg.nmr_port))
@@ -152,11 +184,6 @@ class LoopWindow(QtWidgets.QMainWindow):
         gen_tab.setObjectName('root')
         gen_tab_lay = widgets.QFormLayout(gen_tab)
         gen_tab_lay.setContentsMargins(8, 8, 8, 8)
-        self.gen_send_mode = widgets.QComboBox()
-        self.gen_send_mode.addItem('SCPI list mode', GEN_MODE_LIST)
-        self.gen_send_mode.addItem('AM/FM modulation (MXG + NI)', GEN_MODE_AM_FM)
-        idx = self.gen_send_mode.findData(cfg.gen_send_mode)
-        self.gen_send_mode.setCurrentIndex(idx if idx >= 0 else 0)
         self.gen_rf_seconds = self._spin(widgets, cfg.gen_rf_seconds, 0.1, 3600.0, 1.0, 1)
         self.gen_bin_us = self._spin(widgets, cfg.gen_bin_us, 1.0, 10000.0, 1.0, 1)
         self.gen_step_us = self._spin(widgets, cfg.gen_step_us, 0.0, 1000.0, 1.0, 1)
@@ -169,7 +196,6 @@ class LoopWindow(QtWidgets.QMainWindow):
         edit_addr.clicked.connect(lambda: self._edit_field(
             'gen_addr', 'RF generator', 'host:5025 or MXG VISA resource', self.addr_note))
         self.send_btn.clicked.connect(lambda: self._submit(('send', None)))
-        gen_tab_lay.addRow('Output mode', self.gen_send_mode)
         gen_tab_lay.addRow(edit_addr)
         gen_tab_lay.addRow(self.addr_note)
         gen_tab_lay.addRow('RF on time s', self.gen_rf_seconds)
@@ -177,20 +203,20 @@ class LoopWindow(QtWidgets.QMainWindow):
         gen_tab_lay.addRow('step us', self.gen_step_us)
         gen_tab_lay.addRow(self.send_btn)
         inst_tabs.addTab(gen_tab, 'Generator')
-        nmr_lay.addRow(self.mode)
         nmr_lay.addRow(inst_tabs)
         col.addWidget(nmr_box)
         col.addStretch(1)
 
         self._sim_controls = (
-            self.period, self.rf_delay, self.sweeps, self.sweep_delay, self.sim_step,
+            self.period, self.rf_delay, self.rf_delay_std, self.sweeps, self.sweep_delay,
+            self.sweep_delay_std, self.nmr_overhead, self.sim_step,
             self.ssrf, self.afp, self.dnp, self.nmr_noise,
         )
         self._live_controls = (
             inst_tabs, self.nmr_port, edit_addr, self.send_btn,
-            self.gen_send_mode, self.gen_rf_seconds, self.gen_bin_us, self.gen_step_us,
+            self.gen_rf_seconds, self.gen_bin_us, self.gen_step_us,
         )
-        self._am_fm_controls = (self.gen_rf_seconds, self.gen_bin_us, self.gen_step_us)
+        self._mxg_controls = (self.gen_rf_seconds, self.gen_bin_us, self.gen_step_us)
 
         scroll = widgets.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -235,7 +261,8 @@ class LoopWindow(QtWidgets.QMainWindow):
             self._p0_ready = True
         self.p0.valueChanged.connect(self._on_p0)
         for widget in (
-            self.period, self.rf_delay, self.sweep_delay, self.sim_step, self.nmr_noise,
+            self.period, self.rf_delay, self.rf_delay_std, self.sweep_delay,
+            self.sweep_delay_std, self.nmr_overhead, self.sim_step, self.nmr_noise,
         ):
             widget.valueChanged.connect(self._push)
         self.sweeps.valueChanged.connect(self._push)
@@ -299,8 +326,11 @@ class LoopWindow(QtWidgets.QMainWindow):
         cfg = {
             'period': float(self.period.value()),
             'rf_delay': float(self.rf_delay.value()),
+            'rf_delay_std': float(self.rf_delay_std.value()),
             'sweeps': int(self.sweeps.value()),
             'sweep_delay': float(self.sweep_delay.value()),
+            'sweep_delay_std': float(self.sweep_delay_std.value()),
+            'nmr_overhead': float(self.nmr_overhead.value()),
             'sim_step': float(self.sim_step.value()),
             'nmr_noise': float(self.nmr_noise.value()),
             'ssrf': self.ssrf.isChecked(),
@@ -354,13 +384,22 @@ class LoopWindow(QtWidgets.QMainWindow):
         self._sync_enabled()
 
     def _on_gen_mode(self, _index=None):
-        self._sync_am_fm_controls()
+        self._sync_protocol_controls()
 
-    def _sync_am_fm_controls(self):
+    def _sync_protocol_controls(self):
         live = self.mode.isChecked()
-        am_fm = self.gen_send_mode.currentData() == GEN_MODE_AM_FM
-        for widget in self._am_fm_controls:
-            widget.setEnabled(live and am_fm)
+        proto = normalize_gen_mode(self.gen_send_mode.currentData())
+        mxg = proto == GEN_MODE_MXG
+        unh = proto == GEN_MODE_UNH
+        for widget in self._mxg_controls:
+            widget.setEnabled(live and mxg)
+        if live:
+            self.send_btn.setEnabled(not unh)
+            self.send_btn.setToolTip(
+                'UNH protocol is not implemented yet' if unh else 'Send the latest inferred program'
+            )
+        else:
+            self.send_btn.setToolTip('')
 
     def _edit_field(self, key, title, label, note):
         text, ok = QtWidgets.QInputDialog.getText(
@@ -391,9 +430,8 @@ class LoopWindow(QtWidgets.QMainWindow):
             widget.setEnabled(not live)
         for widget in self._live_controls:
             widget.setEnabled(live)
-        self._sync_am_fm_controls()
+        self._sync_protocol_controls()
         self.p0.setEnabled(not running)
-        self.mode.setEnabled(not running)
 
     def _set_error_banner(self, message):
         text = str(message).strip()
@@ -421,8 +459,8 @@ class LoopWindow(QtWidgets.QMainWindow):
             self.mode.blockSignals(True)
             self.mode.setChecked(bool(snap['instrument']))
             self.mode.blockSignals(False)
-        mode = snap.get('gen_send_mode', GEN_MODE_LIST)
-        if self.gen_send_mode.currentData() != mode:
+        mode = normalize_gen_mode(snap.get('gen_send_mode', GEN_MODE_TCP))
+        if normalize_gen_mode(self.gen_send_mode.currentData()) != mode:
             self.gen_send_mode.blockSignals(True)
             idx = self.gen_send_mode.findData(mode)
             if idx >= 0:
@@ -435,6 +473,7 @@ class LoopWindow(QtWidgets.QMainWindow):
         self.status_detail.setText(detail)
         self.status_detail.setVisible(bool(detail))
         self._draw(snap)
+        self.evolution.apply(snap)
         self._sync_enabled()
 
     def _draw(self, snap):
@@ -479,6 +518,8 @@ class LoopWindow(QtWidgets.QMainWindow):
         self.ax_q.figure.canvas.draw_idle()
 
     def closeEvent(self, event):
+        if hasattr(self, 'evolution') and self.evolution is not None:
+            self.evolution.close()
         engine = self.engine if self.worker is None else self.worker.engine
         if engine is not None:
             engine.nmr.stop()

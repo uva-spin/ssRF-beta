@@ -4,9 +4,19 @@ import socket
 from ssrf_loop.mxg_hardware.playback import MxgPlaybackError, play_power_profile, stop_playback
 from ssrf_loop.rf_profile import trim_rf_program
 
-GEN_MODE_LIST = 'list'
-GEN_MODE_AM_FM = 'am_fm'
-GENERATOR_SEND_MODES = (GEN_MODE_LIST, GEN_MODE_AM_FM)
+GEN_MODE_TCP = 'tcp'
+GEN_MODE_MXG = 'mxg'
+GEN_MODE_UNH = 'unh'
+# Backward-compatible aliases (older configs / scripts).
+GEN_MODE_LIST = GEN_MODE_TCP
+GEN_MODE_AM_FM = GEN_MODE_MXG
+GENERATOR_SEND_MODES = (GEN_MODE_TCP, GEN_MODE_MXG, GEN_MODE_UNH)
+_LEGACY_GEN_MODES = {'list': GEN_MODE_TCP, 'am_fm': GEN_MODE_MXG}
+
+
+def normalize_gen_mode(mode):
+    text = str(mode or GEN_MODE_TCP).strip().lower()
+    return _LEGACY_GEN_MODES.get(text, text)
 
 
 def parse_address(address, default_port=5025):
@@ -78,20 +88,26 @@ def send_am_fm_program(program, u_max, seconds, bin_us, step_us, mxg_address):
     return label
 
 
+def send_unh_program(_program, _address):
+    raise RuntimeError('UNH generator protocol is not implemented yet')
+
+
 def send_program(mode, address, program, *, u_max, seconds=30.0, bin_us=51.0, step_us=15.0):
     program = trim_rf_program(program, u_max)
     if program['powers'].size == 0:
         raise ValueError('No RF bins above the power cut; nothing to send')
-    mode = str(mode or GEN_MODE_LIST).strip().lower()
-    if mode == GEN_MODE_LIST:
+    mode = normalize_gen_mode(mode)
+    if mode == GEN_MODE_TCP:
         return send_list_program(address, program)
-    if mode == GEN_MODE_AM_FM:
+    if mode == GEN_MODE_MXG:
         return send_am_fm_program(program, u_max, seconds, bin_us, step_us, address)
+    if mode == GEN_MODE_UNH:
+        return send_unh_program(program, address)
     raise ValueError(f'unknown generator send mode {mode!r}')
 
 
 def stop_generator_output(mode):
-    if str(mode).lower() == GEN_MODE_AM_FM:
+    if normalize_gen_mode(mode) == GEN_MODE_MXG:
         stop_playback()
 
 

@@ -9,8 +9,8 @@ from ssrf_realtime.presets import material_path
 
 from ssrf_loop.clock import Clock
 from ssrf_loop.config import Cfg
-from ssrf_loop.constants import STEP_DT, TRACE
-from ssrf_loop.generator import send_program, stop_generator_output
+from ssrf_loop.constants import LIVE_TRACE, STEP_DT, TRACE
+from ssrf_loop.generator import normalize_gen_mode, send_program, stop_generator_output
 from ssrf_loop.nmr import NmrListener, parse_nmr_payload
 from ssrf_loop.polarization import load_polarization_model, predict_polarization
 from ssrf_loop.rf_profile import load_rf_profile, predict_rf_profile, zero_weak_rf_bins
@@ -30,6 +30,12 @@ class LoopEngine:
         self.pq_t = deque(maxlen=TRACE)
         self.pq_p = deque(maxlen=TRACE)
         self.pq_q = deque(maxlen=TRACE)
+        self.live_trace_t = deque(maxlen=LIVE_TRACE)
+        self.live_trace_ip = deque(maxlen=LIVE_TRACE)
+        self.live_trace_im = deque(maxlen=LIVE_TRACE)
+        self.live_freq = None
+        self.live_y = None
+        self.monitor_R = 0.0
         self.paused_at = time.monotonic()
         self.reset()
 
@@ -46,6 +52,10 @@ class LoopEngine:
             self.send()
         elif name == 'mode':
             self.set_mode(bool(payload))
+        elif name == 'monitor_r':
+            self.set_monitor_r(float(payload))
+        elif name == 'live_trace_reset':
+            self._clear_live_trace()
         else:
             raise ValueError(f'unknown command {name}')
 
@@ -58,7 +68,10 @@ class LoopEngine:
                 now = self.paused_at if self.cfg.paused else time.monotonic()
                 self.clock.set_period(period, now)
             self.cfg.period = period
-        for key in ('rf_delay', 'sweep_delay', 'nmr_noise', 'sim_step'):
+        for key in (
+            'rf_delay', 'rf_delay_std', 'sweep_delay', 'sweep_delay_std',
+            'nmr_overhead', 'nmr_noise', 'sim_step',
+        ):
             if key in cfg:
                 setattr(self.cfg, key, float(cfg[key]))
         if 'sweeps' in cfg:
@@ -81,7 +94,7 @@ class LoopEngine:
         if 'gen_addr' in cfg:
             self.cfg.gen_addr = str(cfg['gen_addr'])
         if 'gen_send_mode' in cfg:
-            mode = str(cfg['gen_send_mode'])
+            mode = normalize_gen_mode(cfg['gen_send_mode'])
             if mode != self.cfg.gen_send_mode:
                 stop_generator_output(self.cfg.gen_send_mode)
             self.cfg.gen_send_mode = mode
@@ -116,6 +129,9 @@ class LoopEngine:
         self.pq_t.clear()
         self.pq_p.clear()
         self.pq_q.clear()
+        self._clear_live_trace()
+        self.live_freq = None
+        self.live_y = None
         if self.cfg.instrument:
             self.nmr.start(int(self.cfg.nmr_port))
         else:
@@ -151,10 +167,36 @@ class LoopEngine:
         self.pq_t.clear()
         self.pq_p.clear()
         self.pq_q.clear()
+        self._clear_live_trace()
+        self.live_freq = None
+        self.live_y = None
+        self.monitor_R = float(self.model.params.rf_burn_R)
         self.clock = Clock(float(self.cfg.period), time.monotonic())
         self.phys_at = time.monotonic()
         self.nmr.clear()
         self._infer()
+        self._record_live()
+
+    def _clear_live_trace(self):
+        self.live_trace_t.clear()
+        self.live_trace_ip.clear()
+        self.live_trace_im.clear()
+
+    def set_monitor_r(self, r):
+        self.monitor_R = float(r)
+        self.model.params.rf_burn_R = self.monitor_R
+
+    def _record_live(self):
+        """Sample true lineshape state on every physics step (not clock cycles)."""
+        if self.cfg.instrument:
+            return
+        freq, y = snapshot(self.model)
+        self.live_freq = np.asarray(freq, float)
+        self.live_y = np.asarray(y, float)
+        vals = self.model.local_intensities(self.monitor_R, use_reference=False)
+        self.live_trace_t.append(float(self.model.t))
+        self.live_trace_ip.append(float(vals['Iplus']))
+        self.live_trace_im.append(float(vals['Iminus']))
 
     def tick(self):
         now = self.paused_at if self.cfg.paused else time.monotonic()
@@ -186,6 +228,7 @@ class LoopEngine:
         wall = min(max(0.0, now - self.phys_at), 0.5)  # ponytail: cap a stalled tick at 0.5s
         self.phys_at = now
         self._sim(wall * float(self.cfg.sim_step))
+        self._record_live()
 
     def _on_cycle(self):
         released = []
@@ -236,34 +279,55 @@ class LoopEngine:
             if self.acq is not None and float(self.model.t) + 1e-9 >= float(self.acq['next']):
                 self._take_sweep()
 
+    def _gauss_delay(self, mean, std):
+        """One non-negative draw from N(mean, std). std <= 0 returns the mean."""
+        mean = float(mean)
+        std = float(std)
+        draw = mean if std <= 0.0 else float(self.rng.normal(mean, std))
+        return 0.0 if draw < 0.0 else draw
+
     def _start_acq(self):
         n = int(self.cfg.sweeps)
-        dt = float(self.cfg.sweep_delay)
         if n < 1:
             raise ValueError('Sweeps must be at least 1')
-        if dt <= 0.0:
+        if float(self.cfg.sweep_delay) <= 0.0:
             raise ValueError('Sweep delay must be positive')
         freq, _y = snapshot(self.model)
         self.acq = {
-            'n': 0, 'need': n, 'acc': None, 'dt': dt,
-            'next': float(self.model.t) + dt,
+            'n': 0, 'need': n, 'acc': None, 'settle': False,
+            'next': float(self.model.t) + self._gauss_delay(
+                self.cfg.sweep_delay, self.cfg.sweep_delay_std),
             'freq': np.asarray(freq, float),
         }
 
+    def _finish_acq(self):
+        acq = self.acq
+        self.nmr_shown = {
+            'freq': acq['freq'], 'y': acq['acc'] / acq['n'], 't': float(self.model.t),
+        }
+        self.readout = dict(self.nmr_shown)
+        self.acq = None
+        self._sweeps_drawn = True
+
     def _take_sweep(self):
         acq = self.acq
+        if acq.get('settle'):
+            self._finish_acq()
+            return
         _freq, y = snapshot(self.model)
         y = average_sweeps([y], self.cfg.nmr_noise, self.rng)
         acq['acc'] = y if acq['acc'] is None else acq['acc'] + y
         acq['n'] += 1
-        acq['next'] += float(acq['dt'])
         if acq['n'] >= acq['need']:
-            self.nmr_shown = {
-                'freq': acq['freq'], 'y': acq['acc'] / acq['n'], 't': float(self.model.t),
-            }
-            self.readout = dict(self.nmr_shown)
-            self.acq = None
-            self._sweeps_drawn = True
+            overhead = float(self.cfg.nmr_overhead)
+            if overhead > 0.0:
+                acq['settle'] = True
+                acq['next'] = float(self.model.t) + overhead
+                return
+            self._finish_acq()
+            return
+        acq['next'] = float(self.model.t) + self._gauss_delay(
+            self.cfg.sweep_delay, self.cfg.sweep_delay_std)
 
     def _integrate(self, step):
         step = float(step)
@@ -328,9 +392,10 @@ class LoopEngine:
             raise ValueError(f'pulse has {powers.size} bins, frequency axis has {freq.size}')
         self.program = {'freq': freq, 'powers': powers, 'duration': float(duration)}
         if enqueue:
-            self.clock.enqueue(self.cfg.rf_delay, 'rf', {
-                'powers': powers.copy(), 'duration': float(duration),
-            })
+            self.clock.enqueue(
+                self._gauss_delay(self.cfg.rf_delay, self.cfg.rf_delay_std), 'rf', {
+                    'powers': powers.copy(), 'duration': float(duration),
+                })
 
     def _refresh_instrument(self):
         """Infer only when LabVIEW has sent a new spectrum. Otherwise keep waiting."""
@@ -413,6 +478,12 @@ class LoopEngine:
             'pq_t': [float(v) for v in self.pq_t],
             'pq_p': [float(v) for v in self.pq_p],
             'pq_q': [float(v) for v in self.pq_q],
+            'live_freq': None if self.live_freq is None else np.asarray(self.live_freq, float).copy(),
+            'live_y': None if self.live_y is None else np.asarray(self.live_y, float).copy(),
+            'live_trace_t': [float(v) for v in self.live_trace_t],
+            'live_trace_ip': [float(v) for v in self.live_trace_ip],
+            'live_trace_im': [float(v) for v in self.live_trace_im],
+            'monitor_r': float(self.monitor_R),
             'paused': bool(self.cfg.paused),
             'instrument': bool(self.cfg.instrument),
             'nmr_listen': self._nmr_listen(),
