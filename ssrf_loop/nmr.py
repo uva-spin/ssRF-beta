@@ -1,6 +1,7 @@
 import io
 import queue
 import socket
+import sys
 import threading
 import time
 
@@ -8,36 +9,135 @@ import numpy as np
 
 from ssrf_loop.constants import NMR_PORT
 
+TRIG_HEADER_LEN = 26
 
-def parse_nmr_payload(payload, n_bins, fallback_freq):
-    """One spectrum. One intensity column, or frequency,intensity. Length must match the model."""
+
+def _log_nmr_error(message, payload=None):
+    if payload is None:
+        print(f'[NMR] {message}', file=sys.stderr, flush=True)
+        return
+    preview = repr(payload[:200])
+    if len(payload) > 200:
+        preview += f'... ({len(payload)} total)'
+    print(f'[NMR] {message} | payload={preview}', file=sys.stderr, flush=True)
+
+
+def _resolve_freq(y_size, fallback_freq, *, strict):
+    freq = np.asarray(fallback_freq, float)
+    if int(freq.size) == int(y_size):
+        return freq
+    if strict:
+        raise ValueError('NMR frequency and intensity lengths differ')
+    if freq.size >= 2:
+        return np.linspace(float(freq[0]), float(freq[-1]), int(y_size))
+    return np.arange(int(y_size), dtype=float)
+
+
+def parse_trig_payload(payload, n_bins=None, fallback_freq=None, *, start_idx=TRIG_HEADER_LEN):
+    """Extract a spectrum from a LabVIEW ``TRIG,...`` line without interpolation.
+
+    When ``n_bins`` is given, slices ``fields[start_idx : start_idx + n_bins]``
+    and requires an exact match. When ``n_bins is None``, reads all fields from
+    ``start_idx`` onward.
+    """
+    if isinstance(payload, (bytes, bytearray)):
+        text = bytes(payload).decode('ascii', errors='replace')
+    else:
+        text = str(payload)
+    text = text.replace('\r', '').strip()
+    start_idx = int(start_idx)
+    if n_bins is not None:
+        n_bins = int(n_bins)
+        if n_bins <= 0:
+            msg = f'Invalid n_bins: {n_bins}'
+            _log_nmr_error(msg, text)
+            raise ValueError(msg)
+    parts = [p.strip() for p in text.split(',')]
+    if not parts or parts[0].upper() != 'TRIG':
+        msg = 'NMR payload is not a TRIG packet'
+        _log_nmr_error(msg, text)
+        raise ValueError(msg)
+    n_avail = len(parts) - start_idx
+    if n_avail <= 0:
+        msg = 'NMR payload has no numbers'
+        _log_nmr_error(msg, text)
+        raise ValueError(msg)
+    if n_bins is not None and n_avail != n_bins:
+        msg = f'NMR payload has {n_avail} points, model expects {n_bins}'
+        _log_nmr_error(msg, text)
+        raise ValueError(msg)
+    count = n_avail if n_bins is None else n_bins
+    spec_parts = parts[start_idx : start_idx + count]
+    try:
+        y = np.asarray([float(v) for v in spec_parts], dtype=float)
+    except ValueError:
+        msg = 'NMR payload has no numbers'
+        _log_nmr_error(msg, text)
+        raise ValueError(msg) from None
+    if y.size == 0 or not np.isfinite(y).all():
+        msg = 'NMR payload has no numbers'
+        _log_nmr_error(msg, text)
+        raise ValueError(msg)
+    try:
+        freq = _resolve_freq(y.size, [] if fallback_freq is None else fallback_freq, strict=n_bins is not None)
+    except ValueError as exc:
+        _log_nmr_error(str(exc), text)
+        raise
+    return freq, y
+
+
+def parse_nmr_payload(payload, n_bins=None, fallback_freq=None):
+    """One spectrum. LabVIEW ``TRIG,...`` packet, one intensity column, or frequency,intensity."""
     if isinstance(payload, (bytes, bytearray)):
         text = bytes(payload).decode('ascii', errors='replace')
     else:
         text = str(payload)
     text = text.replace('\r', '').strip()
     if not text:
-        raise ValueError('NMR payload is empty')
+        msg = 'NMR payload is empty'
+        _log_nmr_error(msg, payload)
+        raise ValueError(msg)
+    if text.upper().startswith('TRIG,'):
+        return parse_trig_payload(text, n_bins, fallback_freq)
     try:
         raw = np.loadtxt(io.StringIO(text), delimiter=',', comments='#')
     except ValueError:
         try:
             raw = np.loadtxt(io.StringIO(text), comments='#')
         except ValueError:
-            raise ValueError('NMR payload has no numbers') from None
+            msg = 'NMR payload has no numbers'
+            _log_nmr_error(msg, text)
+            raise ValueError(msg) from None
     raw = np.atleast_1d(np.asarray(raw, float))
     if raw.size == 0 or not np.isfinite(raw).all():
-        raise ValueError('NMR payload has no numbers')
+        msg = 'NMR payload has no numbers'
+        _log_nmr_error(msg, text)
+        raise ValueError(msg)
     if raw.ndim == 1:
         y = raw
-        freq = np.asarray(fallback_freq, float)
+        try:
+            freq = _resolve_freq(y.size, [] if fallback_freq is None else fallback_freq, strict=n_bins is not None)
+        except ValueError as exc:
+            _log_nmr_error(str(exc), text)
+            raise
     else:
         y = raw[:, 1] if raw.shape[1] >= 2 else raw[:, 0]
-        freq = raw[:, 0] if raw.shape[1] >= 2 else np.asarray(fallback_freq, float)
-    if int(y.size) != int(n_bins):
-        raise ValueError(f'NMR payload has {y.size} points, model expects {n_bins}')
+        if raw.shape[1] >= 2:
+            freq = raw[:, 0]
+        else:
+            try:
+                freq = _resolve_freq(y.size, [] if fallback_freq is None else fallback_freq, strict=n_bins is not None)
+            except ValueError as exc:
+                _log_nmr_error(str(exc), text)
+                raise
+    if n_bins is not None and int(y.size) != int(n_bins):
+        msg = f'NMR payload has {y.size} points, model expects {n_bins}'
+        _log_nmr_error(msg, text)
+        raise ValueError(msg)
     if int(freq.size) != int(y.size):
-        raise ValueError('NMR frequency and intensity lengths differ')
+        msg = 'NMR frequency and intensity lengths differ'
+        _log_nmr_error(msg, text)
+        raise ValueError(msg)
     return freq, y
 
 
@@ -157,9 +257,12 @@ class NmrListener:
                     except OSError:
                         pass
         except OSError as exc:
-            self._retry_at = time.monotonic() + 1.0
-            with self._lock:
-                self._err = f'NMR listen :{port} failed ({exc.strerror or exc})'
+            if not stop.is_set():
+                self._retry_at = time.monotonic() + 1.0
+                msg = f'NMR listen :{port} failed ({exc.strerror or exc})'
+                _log_nmr_error(msg)
+                with self._lock:
+                    self._err = msg
         finally:
             with self._lock:
                 if self._srv is srv:
@@ -191,8 +294,8 @@ class NmrListener:
     def _push(self, blob):
         text = blob.decode('ascii', errors='replace') if isinstance(blob, (bytes, bytearray)) else str(blob)
         text = text.replace('\r', '').strip()
-        if text:
+        if text and not text.startswith(';'):
             self._q.put(text)
 
 
-__all__ = ['NMR_PORT', 'NmrListener', 'parse_nmr_payload']
+__all__ = ['NMR_PORT', 'NmrListener', 'TRIG_HEADER_LEN', 'parse_nmr_payload', 'parse_trig_payload']

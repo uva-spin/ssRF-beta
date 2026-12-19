@@ -1,3 +1,4 @@
+import sys
 import time
 from collections import deque
 
@@ -365,37 +366,55 @@ class LoopEngine:
             self.pq_input = f"NMR average of {int(self.cfg.sweeps)} sweeps"
         self._apply_models(observed, total, freq, enqueue=True)
 
-    def _apply_models(self, observed, pulse_spec, freq, enqueue):
+    def _apply_models(self, observed, pulse_spec, freq, enqueue, *, raise_on_error=True):
         observed = np.asarray(observed, float)
         pulse_spec = np.asarray(pulse_spec, float)
         freq = np.asarray(freq, float)
-        if pulse_spec.size != self.obs_dim:
-            raise ValueError(f'spectrum {pulse_spec.size} bins, pulse model expects {self.obs_dim}')
-        if observed.size != int(self.polarization_stats['num_bins']):
-            raise ValueError(
-                f'spectrum {observed.size} bins, polarization model expects '
-                f'{self.polarization_stats["num_bins"]}'
-            )
-        t0 = time.perf_counter()
-        p, q, self.step = predict_polarization(
-            self.polarization_net, self.polarization_stats, observed, self.playback)
-        self.pq_dt = time.perf_counter() - t0
-        self.pq = (p, q)
-        self.pq_t.append(float(self.model.t))
-        self.pq_p.append(p)
-        self.pq_q.append(q)
-        t1 = time.perf_counter()
-        powers, duration = predict_rf_profile(
-            self.rf_profile, self.rf_bounds, pulse_spec, torch.device('cpu'))
-        self.pulse_dt = time.perf_counter() - t1
-        if powers.size != freq.size:
-            raise ValueError(f'pulse has {powers.size} bins, frequency axis has {freq.size}')
-        self.program = {'freq': freq, 'powers': powers, 'duration': float(duration)}
-        if enqueue:
-            self.clock.enqueue(
-                self._gauss_delay(self.cfg.rf_delay, self.cfg.rf_delay_std), 'rf', {
-                    'powers': powers.copy(), 'duration': float(duration),
-                })
+        errors = []
+
+        pol_bins = int(self.polarization_stats['num_bins'])
+        try:
+            if observed.size != pol_bins:
+                raise ValueError(f'spectrum has {observed.size} bins, expects {pol_bins}')
+            t0 = time.perf_counter()
+            p, q, self.step = predict_polarization(
+                self.polarization_net, self.polarization_stats, observed, self.playback)
+            self.pq_dt = time.perf_counter() - t0
+            self.pq = (p, q)
+            self.pq_t.append(float(self.model.t))
+            self.pq_p.append(p)
+            self.pq_q.append(q)
+        except Exception as exc:
+            msg = f'Polarization model: {exc}'
+            print(f'[Model] {msg}', file=sys.stderr, flush=True)
+            errors.append(msg)
+
+        try:
+            if pulse_spec.size != self.obs_dim:
+                raise ValueError(f'spectrum has {pulse_spec.size} bins, expects {self.obs_dim}')
+            t1 = time.perf_counter()
+            powers, duration = predict_rf_profile(
+                self.rf_profile, self.rf_bounds, pulse_spec, torch.device('cpu'))
+            self.pulse_dt = time.perf_counter() - t1
+            if powers.size != freq.size:
+                raise ValueError(f'pulse has {powers.size} bins, frequency axis has {freq.size}')
+            self.program = {'freq': freq, 'powers': powers, 'duration': float(duration)}
+            if enqueue:
+                self.clock.enqueue(
+                    self._gauss_delay(self.cfg.rf_delay, self.cfg.rf_delay_std), 'rf', {
+                        'powers': powers.copy(), 'duration': float(duration),
+                    })
+        except Exception as exc:
+            msg = f'RF profile model: {exc}'
+            print(f'[Model] {msg}', file=sys.stderr, flush=True)
+            errors.append(msg)
+
+        if errors:
+            combined = '; '.join(errors)
+            if raise_on_error:
+                raise ValueError(combined)
+            return combined
+        return ''
 
     def _refresh_instrument(self):
         """Infer only when LabVIEW has sent a new spectrum. Otherwise keep waiting."""
@@ -413,15 +432,14 @@ class LoopEngine:
             return
         freq, _y = snapshot(self.model)
         try:
-            freq, y = parse_nmr_payload(payload, self.obs_dim, freq)
+            freq, y = parse_nmr_payload(payload, None, freq)
         except ValueError as exc:
             self.err = str(exc)
             return
         self.readout = {'freq': freq, 'y': y, 't': float(self.model.t)}
         self.nmr_shown = self.readout
         self.pq_input = 'NMR socket'
-        self.err = ''
-        self._apply_models(y, y, freq, enqueue=False)
+        self.err = self._apply_models(y, y, freq, enqueue=False, raise_on_error=False)
 
     def send(self):
         try:
