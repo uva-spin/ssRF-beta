@@ -59,7 +59,10 @@ def play_power_profile(
         try:
             with MxgDriver(setup) as mxg:
                 mxg.configure_mxg(drive.cw_dbm, cal, fm_on=True, am_on=True)
+                start_write_time = time.monotonic()
                 mxg.start(fm_wave, am_wave)
+                end_write_time = time.monotonic()
+                print(f"Write time: {end_write_time - start_write_time:.3f} seconds")
                 end = time.monotonic() + float(seconds)
                 while time.monotonic() < end and not _stop.is_set():
                     time.sleep(0.05)
