@@ -157,9 +157,33 @@ def run_gui_check(args, QtWidgets):
     win.mode.setChecked(True)
     assert not win.period.isEnabled() and win.send_btn.isEnabled()
     win.mode.setChecked(False)
-    assert win.period.isEnabled() and not win.send_btn.isEnabled()
+    assert win.period.isEnabled() and win.send_btn.isEnabled() and not win.nmr_port.isEnabled()
     win.hold_btn.click()
     assert win.p0.isEnabled()
+    # model input: the simulated sample, paced by LabVIEW (one spectrum = one loop, the RF played on the sample)
+    eng.run()
+    eng.cfg.nmr_port = 0
+    eng.set_mode(True)
+    deadline = time.monotonic() + 2.0
+    while eng.nmr.bound_port() is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    eng.command('cfg', {'model_input': 'sim'})
+    n_real, t_sim = eng.nmr_real_n, float(eng.model.t)
+    with socket.create_connection(('127.0.0.1', eng.nmr.bound_port()), timeout=2) as sock:
+        sock.sendall((','.join(repr(float(v)) for v in vals) + '\n').encode())
+        deadline = time.monotonic() + 2.0
+        while eng.nmr_real_n == n_real and time.monotonic() < deadline:
+            eng.tick()
+            time.sleep(0.01)
+    assert eng.nmr_real_n == n_real + 1 and eng.pq_input.startswith('simulated sample'), eng.pq_input
+    assert eng.program is not None, eng.err
+    assert not np.allclose(eng.readout['y'], vals), 'the model read the LabVIEW spectrum'
+    assert eng.burn is not None or eng.held is not None, 'the program was not played on the simulated sample'
+    assert float(eng.model.t) >= t_sim
+    win.apply(eng.snapshot())
+    assert 'SIMULATED' in win.status_detail.text() and win.model_input.currentData() == 'sim'
+    eng.command('cfg', {'model_input': 'real'})
+    eng.set_mode(False)
     win.close()
 
     frozen = FrozenModels(

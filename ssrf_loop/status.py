@@ -61,5 +61,10 @@ def detail_text(snap):
     if snap.get('instrument'):
         listen = snap.get('nmr_listen') or 'NMR socket'
         tail = snap.get('sent') or 'generator not sent yet'
+        if snap.get('model_input') == 'sim':
+            return (f"Instrument  {listen}  ·  model input SIMULATED (LabVIEW sets the pace: "
+                    f"{int(snap.get('nmr_real_n') or 0)} spectra)  ·  {snap.get('burn') or ''}  ·  {tail}")
         return f"Instrument  {listen}  ·  {tail}"
-    return str(snap.get('burn') or '')
+    burn = str(snap.get('burn') or '')
+    sent = snap.get('sent')
+    return f"{burn}  ·  {sent}" if sent else burn

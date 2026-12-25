@@ -21,3 +21,6 @@ env/
 
 # generated datasets
 data/
+
+# ssrf_loop: the last NMR packet received (nmr.py LAST_PACKET)
+logs/

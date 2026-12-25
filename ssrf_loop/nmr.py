@@ -4,12 +4,16 @@ import socket
 import sys
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 
 from ssrf_loop.constants import NMR_PORT
 
-TRIG_HEADER_LEN = 26
+TRIG_HEADER_LEN = 26  # fallback: 'TRIG' and 25 header numbers, then the points
+TRIG_HEADER_FULL = 27  # SaveData.vi's header (SendRFTrigger.vi sends it before the points); the first 2 may be missing
+LAST_PACKET = Path(__file__).resolve().parents[1] / 'logs' / 'last_nmr_packet.txt'
+last_trig = {}  # how the last TRIG line was read: numbers, header, points, how
 
 
 def _log_nmr_error(message, payload=None):
@@ -31,6 +35,20 @@ def _resolve_freq(y_size, fallback_freq, *, strict):
     if freq.size >= 2:
         return np.linspace(float(freq[0]), float(freq[-1]), int(y_size))
     return np.arange(int(y_size), dtype=float)
+
+
+def _trig_points(nums):
+    """The sweep points of a TRIG line's numbers (after 'TRIG'), and the header length; (None, None) if neither
+    form fits. The header holds their count: header[6] in the 27-number form, header[4] in the 25-number form
+    (ssrf-loop's tcp_run_power_profile.event_from_numbers reads it the same way)."""
+    for head, count_at in ((TRIG_HEADER_FULL, 6), (TRIG_HEADER_FULL - 2, 4)):
+        try:
+            count = int(nums[count_at])
+        except (IndexError, ValueError, OverflowError):
+            continue
+        if len(nums) > head and len(nums) == head + count:
+            return nums[head:], head
+    return None, None
 
 
 def parse_trig_payload(payload, n_bins=None, fallback_freq=None, *, start_idx=TRIG_HEADER_LEN):
@@ -66,14 +84,34 @@ def parse_trig_payload(payload, n_bins=None, fallback_freq=None, *, start_idx=TR
         msg = f'NMR payload has {n_avail} points, model expects {n_bins}'
         _log_nmr_error(msg, text)
         raise ValueError(msg)
-    count = n_avail if n_bins is None else n_bins
-    spec_parts = parts[start_idx : start_idx + count]
     try:
-        y = np.asarray([float(v) for v in spec_parts], dtype=float)
+        nums = [float(v) for v in parts[1:] if v]
     except ValueError:
-        msg = 'NMR payload has no numbers'
-        _log_nmr_error(msg, text)
-        raise ValueError(msg) from None
+        nums = None
+    points, head = _trig_points(nums) if nums else (None, None)
+    last_trig.clear()
+    if points is not None:  # the header's count says where the points are
+        if n_bins is not None and len(points) != n_bins:
+            msg = f'NMR payload has {len(points)} points (from the TRIG header), model expects {n_bins}'
+            _log_nmr_error(msg, text)
+            raise ValueError(msg)
+        y = np.asarray(points, dtype=float)
+        last_trig.update(numbers=len(nums), header=head, points=len(points), how='the header count')
+    else:  # neither form: the fixed rule, 'TRIG' and 25 header numbers
+        count = n_avail if n_bins is None else n_bins
+        spec_parts = parts[start_idx : start_idx + count]
+        try:
+            y = np.asarray([float(v) for v in spec_parts], dtype=float)
+        except ValueError:
+            msg = 'NMR payload has no numbers'
+            _log_nmr_error(msg, text)
+            raise ValueError(msg) from None
+        seen = {i: nums[i] for i in (4, 6) if nums and len(nums) > i}
+        last_trig.update(numbers=len(parts) - 1, header=start_idx - 1, points=int(y.size),
+                         how=f'the fixed 25-number header (the header count did not fit: header[4], [6] = '
+                             f'{seen.get(4)}, {seen.get(6)})')
+        _log_nmr_error(f'TRIG line: {len(parts) - 1} numbers, the header count fits neither 25 nor 27 header '
+                       f'numbers; read {y.size} points after 25 (header[4], [6] = {seen.get(4)}, {seen.get(6)})')
     if y.size == 0 or not np.isfinite(y).all():
         msg = 'NMR payload has no numbers'
         _log_nmr_error(msg, text)
@@ -296,6 +334,12 @@ class NmrListener:
         text = text.replace('\r', '').strip()
         if text and not text.startswith(';'):
             self._q.put(text)
+            try:  # the last packet, to check what LabVIEW sends (header, number of points)
+                LAST_PACKET.parent.mkdir(exist_ok=True)
+                LAST_PACKET.write_text(f"# received {time.strftime('%Y-%m-%d %H:%M:%S')}, "
+                                       f"{text.count(',') + 1} comma fields\n{text}\n")
+            except OSError:
+                pass
 
 
 __all__ = ['NMR_PORT', 'NmrListener', 'TRIG_HEADER_LEN', 'parse_nmr_payload', 'parse_trig_payload']
