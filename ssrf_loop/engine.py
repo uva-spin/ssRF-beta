@@ -12,7 +12,7 @@ from ssrf_loop.clock import Clock
 from ssrf_loop.config import Cfg
 from ssrf_loop.constants import LIVE_TRACE, STEP_DT, TRACE
 from ssrf_loop.generator import normalize_gen_mode, send_program, stop_generator_output
-from ssrf_loop.nmr import NmrListener, parse_nmr_payload
+from ssrf_loop.nmr import NmrListener, last_trig, parse_nmr_payload
 from ssrf_loop.polarization import load_polarization_model, predict_polarization
 from ssrf_loop.rf_profile import load_rf_profile, predict_rf_profile, zero_weak_rf_bins
 from ssrf_loop.sim import average_sweeps, coast, play, run_afp, snapshot
@@ -102,6 +102,13 @@ class LoopEngine:
         for key in ('gen_rf_seconds', 'gen_bin_us', 'gen_step_us'):
             if key in cfg:
                 setattr(self.cfg, key, float(cfg[key]))
+        if 'gen_auto' in cfg:
+            self.cfg.gen_auto = str(cfg['gen_auto'])
+        if 'model_input' in cfg:
+            model_input = 'sim' if str(cfg['model_input']) == 'sim' else 'real'
+            if model_input != self.cfg.model_input:
+                self.cfg.model_input = model_input
+                self.phys_at = time.monotonic()  # the simulated sample goes on from now, no jump
         if 'p0' in cfg:
             self.cfg.p0 = float(cfg['p0'])
         if reset:
@@ -133,6 +140,7 @@ class LoopEngine:
         self._clear_live_trace()
         self.live_freq = None
         self.live_y = None
+        self.phys_at = time.monotonic()
         if self.cfg.instrument:
             self.nmr.start(int(self.cfg.nmr_port))
         else:
@@ -164,6 +172,8 @@ class LoopEngine:
         self.afp_note = 'AFP off'
         self.pq_input = 'lineshape, waiting for NMR'
         self.err = ''
+        self.nmr_real = None  # the last LabVIEW spectrum (instrument loop)
+        self.nmr_real_n = 0
         self._sweeps_drawn = False
         self.pq_t.clear()
         self.pq_p.clear()
@@ -189,7 +199,7 @@ class LoopEngine:
 
     def _record_live(self):
         """Sample true lineshape state on every physics step (not clock cycles)."""
-        if self.cfg.instrument:
+        if self.cfg.instrument and self.cfg.model_input != 'sim':
             return
         freq, y = snapshot(self.model)
         self.live_freq = np.asarray(freq, float)
@@ -203,6 +213,8 @@ class LoopEngine:
         now = self.paused_at if self.cfg.paused else time.monotonic()
         if not self.cfg.paused and self.cfg.instrument:
             try:
+                if self.cfg.model_input == 'sim':  # the simulated sample keeps running: the model reads it
+                    self._advance_physics(now)
                 self._refresh_instrument()
             except Exception as exc:
                 self.err = str(exc)
@@ -242,7 +254,9 @@ class LoopEngine:
             self._accept(payload)
         if released and not self.cfg.instrument:
             self._start_acq()
+        before = self.program
         self._infer()
+        self._auto_send(before)
 
     def _accept(self, packet):
         self.rf_packet = packet
@@ -435,11 +449,50 @@ class LoopEngine:
             freq, y = parse_nmr_payload(payload, None, freq)
         except ValueError as exc:
             self.err = str(exc)
+            if self.cfg.model_input == 'sim':  # the spectrum still set the pace
+                self.nmr_real_n += 1
+                self._simulated_loop(self.err)
+            return
+        self.nmr_real = {'freq': freq, 'y': y, 't': float(self.model.t)}
+        self.nmr_real_n += 1
+        if self.cfg.model_input == 'sim':
+            self._simulated_loop('')
             return
         self.readout = {'freq': freq, 'y': y, 't': float(self.model.t)}
         self.nmr_shown = self.readout
         self.pq_input = 'NMR socket'
+        before = self.program
         self.err = self._apply_models(y, y, freq, enqueue=False, raise_on_error=False)
+        if 'bins, expects' in (self.err or '') and last_trig:  # say where the count came from
+            self.err += (f" (TRIG line: {last_trig['points']} points by {last_trig['how']}, header "
+                         f"{last_trig['header']} numbers; see logs/last_nmr_packet.txt)")
+        self._auto_send(before)
+
+    def _simulated_loop(self, real_err):
+        """One NMR exp loop paced by a LabVIEW spectrum, with the simulated sample as the model's input: infer from
+        its spectrum, play the program on it (it answers the RF the generator drives), and auto send."""
+        freq, total = snapshot(self.model)
+        freq = np.asarray(freq, float)
+        y = average_sweeps([np.asarray(total, float)], self.cfg.nmr_noise, self.rng)
+        self.readout = {'freq': freq, 'y': y, 't': float(self.model.t)}
+        self.nmr_shown = self.readout
+        self.pq_input = f'simulated sample, paced by LabVIEW spectrum #{self.nmr_real_n}'
+        before = self.program
+        err = self._apply_models(y, total, freq, enqueue=False, raise_on_error=False)
+        self.err = '; '.join(e for e in (real_err and f'LabVIEW spectrum not read: {real_err}', err) if e)
+        if self.program is not before and self.program is not None:
+            self._accept({'powers': np.asarray(self.program['powers'], float).copy(),
+                          'duration': float(self.program['duration'])})
+        self._auto_send(before)
+
+    def _auto_send(self, before):
+        """auto send: the program just inferred (a new NMR spectrum, or a simulation clock cycle), sent as the
+        Send button sends it."""
+        if self.program is before or self.cfg.gen_auto != 'every':
+            return
+        err = self.err
+        self.send()
+        self.err = '; '.join(e for e in (err, self.err) if e)
 
     def send(self):
         try:
@@ -470,7 +523,7 @@ class LoopEngine:
         burn = 'idle' if self.burn is None else f'playing {self.burn[1]:.2f} s left'
         if self.held is not None:
             burn += ', newer program waiting'
-        if not self.cfg.instrument:
+        if not self.cfg.instrument or self.cfg.model_input == 'sim':
             burn = f'{self.afp_note}  {burn}'
         return {
             'cycles': int(self.clock.cycles),
@@ -511,6 +564,9 @@ class LoopEngine:
             'p0': float(self.model.params.p0),
             'pq_input': self.pq_input,
             'gen_send_mode': str(self.cfg.gen_send_mode),
+            'gen_auto': str(self.cfg.gen_auto),
+            'model_input': str(self.cfg.model_input),
+            'nmr_real_n': int(self.nmr_real_n),
         }
 
     def _nmr_listen(self):
